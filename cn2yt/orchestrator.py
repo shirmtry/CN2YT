@@ -39,6 +39,7 @@ from .models import (
     Localization,
     RunStats,
 )
+from .media_validation import load_cached_validation, save_validation, validate_media_file
 from .state import StateDB, iso
 from .subtitles import SubtitleOutcome, SubtitleSegment, load_segments_file, process_video_subtitles
 from .uploader import YouTubeUploader
@@ -795,7 +796,11 @@ class Pipeline:
             )
             return "failed"
         except Exception as exc:
-            reason_code = "failed_dubbing" if exc.__class__.__name__ == "DubbingError" else None
+            reason_code = (
+                "failed_dubbing"
+                if exc.__class__.__name__ == "DubbingError"
+                else "failed_processing"
+            )
             self.log.error("Xu ly %s that bai: %s", video_key, exc, exc_info=self.log.isEnabledFor(logging.DEBUG))
             self.state.fail(video_key, str(exc), retryable=True, reason_code=reason_code)
             return "failed"
@@ -872,6 +877,27 @@ class Pipeline:
             return "blocked"
         return None
 
+    def _validate_douyin_source(self, path: Any) -> dict[str, Any]:
+        cached = load_cached_validation(path)
+        if cached is not None and cached.get("valid"):
+            return cached
+        timeout = min(
+            600,
+            max(120, int(getattr(self.config.douyin, "timeout_seconds", 120)) * 2),
+        )
+        report = validate_media_file(
+            path,
+            ffprobe_path=self.config.editor.ffprobe_path,
+            ffmpeg_path=self.config.editor.ffmpeg_path,
+            require_audio=False,
+            full_decode=True,
+            timeout=timeout,
+            include_sha256=True,
+        )
+        if report.get("valid"):
+            save_validation(path, report)
+        return report
+
     def _ensure_download(
         self,
         row: dict[str, Any],
@@ -891,17 +917,36 @@ class Pipeline:
 
         local_path = row.get("local_path")
         if local_path and Path(local_path).is_file():
-            self.log.info("Dung lai video da tai: %s", local_path)
-            if not info:
-                info = self._read_cached_info(candidate)
-            return DownloadedMedia(
-                path=str(local_path),
-                info_path=None,
-                thumbnail_path=row.get("thumbnail_path"),
-                info=info,
-            )
+            if candidate.platform == "douyin":
+                cached_validation = self._validate_douyin_source(local_path)
+                if not cached_validation.get("valid"):
+                    self.log.warning(
+                        "Bo qua local_path khong hop le cho %s: %s",
+                        candidate.key,
+                        cached_validation.get("reason"),
+                    )
+                    local_path = None
+            if local_path:
+                self.log.info("Dung lai video da tai: %s", local_path)
+                if not info:
+                    info = self._read_cached_info(candidate)
+                return DownloadedMedia(
+                    path=str(local_path),
+                    info_path=None,
+                    thumbnail_path=row.get("thumbnail_path"),
+                    info=info,
+                )
 
         media = self.downloader.download(candidate)
+        if candidate.platform == "douyin":
+            validation = self._validate_douyin_source(media.path)
+            if not validation.get("valid"):
+                raise DownloadError(
+                    f"Source Douyin khong hop le: {validation.get('reason_code')} — {validation.get('reason')}",
+                    reason_code=str(validation.get("reason_code") or "download_media_invalid"),
+                    attempts=[{"strategy": "source_validation", "outcome": "failed", "ok": False, "reason_code": validation.get("reason_code"), "error_summary": validation.get("reason")}],
+                    retryable=True,
+                )
         info = media.info or {}
         meta["info"] = self._trim_info(info)
         self.state.update(

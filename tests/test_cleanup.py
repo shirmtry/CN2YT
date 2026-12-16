@@ -4,6 +4,9 @@ import json
 import logging
 from pathlib import Path
 
+import cv2
+import numpy as np
+
 from cn2yt.cleanup import build_youtube_metadata, cleanup_video
 from cn2yt.config import Config
 from cn2yt.editor import MediaProbe
@@ -67,7 +70,13 @@ class FakeDownloader:
         workdir = self.workdir_for(candidate)
         workdir.mkdir(parents=True, exist_ok=True)
         raw = workdir / "raw.mp4"
-        raw.write_bytes(b"raw-video" * 100)
+        writer = cv2.VideoWriter(
+            str(raw), cv2.VideoWriter_fourcc(*"mp4v"), 10, (160, 90)
+        )
+        for index in range(12):
+            frame = np.full((90, 160, 3), (30 + index * 5, 80, 140), dtype=np.uint8)
+            writer.write(frame)
+        writer.release()
         thumbnail = workdir / "cover.jpg"
         thumbnail.write_bytes(b"thumb" * 10)
         (workdir / "raw.info.json").write_text("{}", encoding="utf-8")

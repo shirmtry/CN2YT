@@ -530,3 +530,73 @@ def test_pipeline_does_not_mark_ready_when_dubbing_failed(tmp_path: Path, monkey
         assert pipeline.uploader.calls == []
     finally:
         pipeline.close()
+
+
+
+def test_pipeline_rejects_invalid_douyin_source_before_processing(tmp_path: Path, monkeypatch) -> None:
+    pipeline = build_pipeline(tmp_path, dry_run=True)
+    candidate = Candidate(
+        platform="douyin",
+        video_id="7711391420342390054",
+        url="https://www.douyin.com/video/7711391420342390054",
+        title="Invalid source",
+    )
+    source = tmp_path / "work" / "douyin" / candidate.video_id / f"{candidate.video_id}.mp4"
+    source.parent.mkdir(parents=True, exist_ok=True)
+    source.write_text("<html>error page</html>", encoding="utf-8")
+
+    class InvalidDouyinDownloader(FakeDownloader):
+        def download(self, cand: Candidate) -> DownloadedMedia:
+            self.calls += 1
+            return DownloadedMedia(
+                path=str(source),
+                info_path=None,
+                thumbnail_path=None,
+                info={
+                    "id": cand.video_id,
+                    "title": cand.title or "Video goc",
+                    "uploader": "Tac gia",
+                    "license": ALLOWED_LICENSE,
+                    "webpage_url": cand.url,
+                    "duration": 30,
+                },
+            )
+
+    pipeline.downloader = InvalidDouyinDownloader(tmp_path / "work")
+    editor_calls: list[str] = []
+    monkeypatch.setattr(pipeline.editor, "edit", lambda *a, **k: editor_calls.append("edit"))
+    try:
+        pipeline.state.add_candidate(candidate)
+        result = pipeline.process(candidate.key)
+        assert result == "failed"
+        row = pipeline.state.get(candidate.key)
+        assert row is not None
+        assert row["status"] == "failed"
+        assert row["meta"]["status_info"]["reason_code"] == "download_media_invalid"
+        assert editor_calls == []
+        assert pipeline.uploader.calls == []
+    finally:
+        pipeline.close()
+
+
+def test_pipeline_render_failure_marks_failed_processing_not_ready(tmp_path: Path, monkeypatch) -> None:
+    pipeline = build_pipeline(tmp_path, dry_run=True)
+    candidate = make_candidate("BV1renderfail")
+    pipeline.config.subtitles.enabled = False
+    pipeline.config.dubbing.enabled = False
+
+    def fail_edit(*args, **kwargs):
+        raise RuntimeError("ffmpeg render failed")
+
+    monkeypatch.setattr(pipeline.editor, "edit", fail_edit)
+    try:
+        pipeline.state.add_candidate(candidate)
+        result = pipeline.process(candidate.key)
+        assert result == "failed"
+        row = pipeline.state.get(candidate.key)
+        assert row is not None
+        assert row["status"] == "failed"
+        assert row["meta"]["status_info"]["reason_code"] == "failed_processing"
+        assert pipeline.uploader.calls == []
+    finally:
+        pipeline.close()
