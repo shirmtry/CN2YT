@@ -238,28 +238,34 @@ class StateDB:
         *,
         retryable: bool = True,
         max_attempts: int = 5,
+        reason_code: str | None = None,
+        attempts: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any] | None:
         row = self.get(video_key)
         if row is None:
             return None
-        attempts = int(row.get("attempts") or 0) + 1
+        attempt_count = int(row.get("attempts") or 0) + 1
         next_retry: str | None = None
-        if retryable and attempts < max_attempts:
-            delay = BACKOFF_MINUTES[min(attempts - 1, len(BACKOFF_MINUTES) - 1)]
+        if retryable and attempt_count < max_attempts:
+            delay = BACKOFF_MINUTES[min(attempt_count - 1, len(BACKOFF_MINUTES) - 1)]
             next_retry = iso(utc_now() + timedelta(minutes=delay))
         meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
         meta = dict(meta)
-        meta["status_info"] = classify_status(STATUS_FAILED, str(error))
+        meta["status_info"] = classify_status(
+            STATUS_FAILED, str(error), reason_code=reason_code
+        )
+        if attempts is not None:
+            meta["download_attempts"] = attempts
         self.update(
             video_key,
             status=STATUS_FAILED,
-            attempts=attempts,
+            attempts=attempt_count,
             error=str(error)[:2000],
             next_retry_at=next_retry,
             meta=meta,
         )
         with self._lock, self._conn:
-            self._audit("failed", video_key, f"attempt={attempts} retry_at={next_retry} error={str(error)[:500]}")
+            self._audit("failed", video_key, f"attempt={attempt_count} retry_at={next_retry} error={str(error)[:500]}")
         return self.get(video_key)
 
     def set_ready(self, video_key: str, **fields: Any) -> bool:
@@ -295,11 +301,15 @@ class StateDB:
         reason: str,
         *,
         category: str = "",
+        reason_code: str | None = None,
+        attempts: list[dict[str, Any]] | None = None,
     ) -> bool:
         with self._lock, self._conn:
             self._audit(f"blocked:{category or status}", video_key, reason[:500])
         meta = self._meta_for(video_key)
-        meta["status_info"] = classify_status(status, reason)
+        meta["status_info"] = classify_status(status, reason, reason_code=reason_code)
+        if attempts is not None:
+            meta["download_attempts"] = attempts
         return self.update(
             video_key,
             status=status,

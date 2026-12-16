@@ -81,6 +81,22 @@ function statusInfo(status, video) {
   const v = video || {};
   const raw = String(status || 'unknown').toLowerCase();
   const code = String(v.reason_code || '').toLowerCase();
+  const extraBadges = {
+    blocked_cookie_decrypt_failed: { kind: 'blocked', label: 'Blocked · Cookie DPAPI lỗi' },
+    blocked_douyin_rate_limited: { kind: 'blocked', label: 'Blocked · Rate limit' },
+    blocked_douyin_access_challenge: { kind: 'blocked', label: 'Blocked · Cần xác minh truy cập' },
+    blocked_region_restricted: { kind: 'blocked', label: 'Blocked · Giới hạn vùng' },
+    blocked_douyin_private: { kind: 'blocked', label: 'Blocked · Video riêng tư' },
+    download_timeout: { kind: 'failed', label: 'Failed · Timeout tải' },
+    download_network_error: { kind: 'failed', label: 'Failed · Lỗi mạng' },
+    download_http_error: { kind: 'failed', label: 'Failed · Lỗi HTTP' },
+    download_media_url_missing: { kind: 'failed', label: 'Failed · Thiếu URL media' },
+    download_media_invalid: { kind: 'failed', label: 'Failed · Media không hợp lệ' },
+    extractor_bug: { kind: 'failed', label: 'Failed · Lỗi extractor' },
+    failed_processing: { kind: 'failed', label: 'Failed · Xử lý lỗi' },
+    upload_failed: { kind: 'failed', label: 'Failed · Upload lỗi' }
+  };
+  if (code && extraBadges[code]) return extraBadges[code];
   if (raw === 'ready') return { kind: 'ready', label: 'Ready' };
   if (raw === 'uploaded') return { kind: 'ready', label: 'Uploaded' };
   if (raw.startsWith('ready')) return { kind: 'ready', label: raw };
@@ -200,6 +216,27 @@ function actionHintText(v) {
     }
     if (code === 'blocked_douyin_not_found') {
       return 'Không tìm thấy video Douyin — kiểm tra lại link/ID trước khi bấm Thử lại tải.';
+    }
+    if (code === 'blocked_cookie_decrypt_failed') {
+      return 'Cookie trình duyệt không giải mã được (DPAPI/App-Bound Encryption). Hãy export cookies.txt và đặt douyin.cookies_file, không silently đổi browser profile.' + cookieText;
+    }
+    if (code === 'blocked_douyin_rate_limited') {
+      return 'Douyin/YouTube đang giới hạn tần suất (429/rate limit). Hãy chờ theo retry-after rồi thử lại; không rotate IP/proxy để né giới hạn.';
+    }
+    if (code === 'blocked_douyin_access_challenge') {
+      return 'Nguồn yêu cầu xác minh truy cập (captcha/security challenge). Không bypass; dùng phiên/mạng hợp lệ rồi thử lại.';
+    }
+    if (code === 'blocked_region_restricted') {
+      return 'Video bị giới hạn theo vùng/khu vực.';
+    }
+    if (code === 'blocked_douyin_private') {
+      return 'Video ở chế độ riêng tư hoặc bị hạn chế truy cập; cần quyền truy cập hợp lệ.';
+    }
+    if (code === 'download_timeout' || code === 'download_network_error' || code === 'download_http_error') {
+      return 'Lỗi tải tạm thời (' + code + '). Kiểm tra mạng rồi bấm Thử lại tải.';
+    }
+    if (code === 'download_media_url_missing' || code === 'download_media_invalid' || code === 'extractor_bug') {
+      return 'Extractor/media lỗi (' + code + '). Xem download_diagnostics.json rồi bấm Thử lại tải; không tự coi là lỗi license.';
     }
     if (hint === 'configure_cookie') {
       return 'Cần cookie hợp lệ (douyin.cookies_from_browser hoặc douyin.cookies_file) rồi bấm Thử lại tải.' + cookieText;

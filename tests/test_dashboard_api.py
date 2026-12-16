@@ -736,8 +736,9 @@ def test_dashboard_reason_codes_for_blocked_and_failed(tmp_path: Path) -> None:
     assert license_row["can_approve"] is True
     assert license_row["can_retry_download"] is False
     download_row = rows[id_download]
-    assert download_row["reason_code"] == "blocked_datacenter_ip"
-    assert "douyin" in download_row["reason_message"].lower()
+    assert download_row["reason_code"] == "blocked_cookie_decrypt_failed"
+    assert "cookie" in download_row["reason_message"].lower()
+    assert "dpapi" in download_row["reason_message"].lower()
     assert download_row["action_hint"] == "configure_cookie"
     assert download_row["can_approve"] is False
     assert download_row["can_retry_download"] is True
@@ -1134,3 +1135,76 @@ def test_dashboard_enqueue_existing_ready_does_not_create_job(
     assert payload["items"][0]["expected_action"] == "exists"
     assert payload["items"][0]["status"] == "ready"
     assert calls == []
+
+
+
+def test_dashboard_stage_fields_and_download_reason_codes(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config = make_config(tmp_path)
+    blocked_id = "7711391420342390054"
+    with StateDB(config.state.db_path) as state:
+        state.add_candidate(
+            Candidate(
+                platform="douyin",
+                video_id=blocked_id,
+                url=f"https://www.douyin.com/video/{blocked_id}",
+            )
+        )
+        state.block(
+            f"douyin:{blocked_id}",
+            "blocked_douyin_all_strategies_failed",
+            "avd: HTTP 429 Too Many Requests",
+            category="douyin",
+            attempts=[
+                {"strategy": "yt-dlp", "outcome": "failed", "reason_code": "blocked_cookie_decrypt_failed"},
+                {"strategy": "avd", "outcome": "failed", "reason_code": "blocked_douyin_rate_limited"},
+            ],
+        )
+    directory = _make_video_dir(config, "1__7715628488968208064", "7715628488968208064", title="Stage fields")
+    meta_path = directory / "youtube_metadata.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["dubbing"].update(
+        {
+            "speaker_count": 2,
+            "speakers": {
+                "speaker_01": {"voice_id": "vi-VN-NamMinhNeural", "provider": "edge"},
+                "speaker_02": {"voice_id": "vi-VN-HoaiMyNeural", "provider": "edge"},
+            },
+            "voice_mapping": {
+                "video_id": "7715628488968208064",
+                "speaker_count": 2,
+                "speakers": {
+                    "speaker_01": {"voice_id": "vi-VN-NamMinhNeural"},
+                    "speaker_02": {"voice_id": "vi-VN-HoaiMyNeural"},
+                },
+            },
+        }
+    )
+    meta["subtitles"].update({"segments_count": 3, "translation_provider": "tokenrouter", "translation_status": "ok"})
+    meta_path.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    (directory / "segments.json").write_text("[]", encoding="utf-8")
+    monkeypatch.setattr("cn2yt.dashboard.probe_duration_ms", lambda *a, **k: 1000)
+    client = _client(config)
+    rows = {row["video_id"]: row for row in client.get("/api/videos").json()}
+    blocked = rows[blocked_id]
+    assert blocked["reason_code"] == "blocked_douyin_rate_limited"
+    assert blocked["action_hint"] == "retry_later"
+    assert blocked["can_retry_download"] is True
+    assert blocked["can_approve"] is False
+    assert blocked["last_strategy"] == "avd"
+    assert blocked["source_exists"] is False
+    assert blocked["final_exists"] is False
+    assert blocked["ocr_ran"] is False
+    assert blocked["translation_ran"] is False
+    assert blocked["dubbing_ran"] is False
+    assert blocked["manual_action_required"] is True
+    ready = rows["7715628488968208064"]
+    assert ready["final_exists"] is True
+    assert ready["ocr_ran"] is True
+    assert ready["translation_ran"] is True
+    assert ready["dubbing_ran"] is True
+    assert ready["speaker_count"] == 2
+    assert ready["voice_mapping"]["speakers"]["speaker_01"]["voice_id"] == "vi-VN-NamMinhNeural"
+    assert ready["voice_mapping"]["speakers"]["speaker_02"]["voice_id"] == "vi-VN-HoaiMyNeural"
+    assert ready["manual_action_required"] is False

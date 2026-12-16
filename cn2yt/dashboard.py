@@ -275,6 +275,46 @@ def _status_group(status: str) -> str:
     return "other"
 
 
+def _last_strategy_for(
+    config: Config, meta: dict[str, Any], video_id: str
+) -> str:
+    attempts = meta.get("download_attempts")
+    if isinstance(attempts, list) and attempts:
+        for item in reversed(attempts):
+            if isinstance(item, dict) and item.get("strategy"):
+                return str(item["strategy"])
+    info = meta.get("info") if isinstance(meta.get("info"), dict) else {}
+    extractor = str(info.get("extractor") or "")
+    if extractor:
+        return extractor
+    diag_path = (
+        config.app.workdir
+        / "douyin"
+        / safe_name(video_id, 60)
+        / "download_diagnostics.json"
+    )
+    if diag_path.is_file():
+        diag = _load_json(diag_path)
+        diag_attempts = diag.get("attempts")
+        if isinstance(diag_attempts, list) and diag_attempts:
+            last = diag_attempts[-1]
+            if isinstance(last, dict) and last.get("strategy"):
+                return str(last["strategy"])
+        if diag.get("provider"):
+            return str(diag["provider"])
+    return ""
+
+
+def _path_exists_nonempty(value: Any) -> bool:
+    if not value:
+        return False
+    try:
+        path = Path(str(value))
+        return path.is_file() and path.stat().st_size > 0
+    except OSError:
+        return False
+
+
 def collect_videos(config: Config) -> list[dict[str, Any]]:
     index = load_index(config.cleanup.keep_final_in)
     reverse = {value: key for key, value in index.items()}
@@ -392,6 +432,42 @@ def collect_videos(config: Config) -> list[dict[str, Any]]:
             if reason != mask_note and not any("fix mask" in note.casefold() for note in notes):
                 notes.append(f"Đã fix mask: {mask_note}")
         status_info = reason_fields(classify_status(display_status, reason))
+        local_path_value = (row or {}).get("local_path")
+        source_exists = (
+            _path_exists_nonempty(local_path_value)
+            if local_path_value
+            else _path_exists_nonempty(directory / "edited_zh.mp4")
+        )
+        final_exists = _path_exists_nonempty(video_file)
+        ocr_ran = bool(
+            sub_info.get("segments_count")
+            or sub_info.get("mode")
+            or state_sub.get("segments_count")
+            or state_sub.get("mode")
+            or segments
+        )
+        translation_ran = bool(
+            sub_info.get("translation_status") in ("ok", "fallback_original")
+            or sub_info.get("translation_provider")
+            or translation.get("provider_used")
+            or metadata.get("translation_provider")
+        )
+        dubbing_ran = bool(dubbing or report) and bool(
+            dubbing_status or merged_dubbing.get("segments")
+        )
+        voice_mapping = (
+            merged_dubbing.get("voice_mapping")
+            or merged_dubbing.get("speaker_voice_mapping")
+            or {}
+        )
+        if not isinstance(voice_mapping, dict):
+            voice_mapping = {}
+        speaker_count = int(
+            merged_dubbing.get("speaker_count")
+            or len(merged_dubbing.get("speakers") or {})
+            if isinstance(merged_dubbing.get("speakers"), dict)
+            else merged_dubbing.get("speaker_count") or 0
+        )
         videos.append(
             {
                 "stt": stt,
@@ -413,6 +489,17 @@ def collect_videos(config: Config) -> list[dict[str, Any]]:
                 "can_approve": status_info["can_approve"],
                 "can_retry_download": status_info["can_retry_download"],
                 "needs_approval": status_info["can_approve"],
+                "manual_action_required": bool(
+                    status_info["can_approve"] or status_info["can_retry_download"]
+                ),
+                "last_strategy": _last_strategy_for(config, state_meta, video_id),
+                "source_exists": source_exists,
+                "final_exists": final_exists,
+                "ocr_ran": ocr_ran,
+                "translation_ran": translation_ran,
+                "dubbing_ran": dubbing_ran,
+                "speaker_count": speaker_count,
+                "voice_mapping": voice_mapping,
                 "notes": notes,
                 "warnings": warnings,
                 "translation_provider": provider,
@@ -464,6 +551,20 @@ def collect_videos(config: Config) -> list[dict[str, Any]]:
         state_voice = str(dubbing.get("voice_used") or dubbing.get("voice") or "")
         state_provider = str(localization.get("translation_provider") or "")
         state_info = _reason_for_row(row)
+        source_exists = _path_exists_nonempty(row.get("local_path"))
+        final_exists = _path_exists_nonempty(row.get("edited_path"))
+        state_sub = meta.get("subtitles") if isinstance(meta.get("subtitles"), dict) else {}
+        state_voice_mapping = (
+            dubbing.get("voice_mapping")
+            or dubbing.get("speaker_voice_mapping")
+            or {}
+        )
+        if not isinstance(state_voice_mapping, dict):
+            state_voice_mapping = {}
+        state_speaker_count = int(
+            dubbing.get("speaker_count")
+            or (len(dubbing.get("speakers") or {}) if isinstance(dubbing.get("speakers"), dict) else 0)
+        )
         videos.append(
             {
                 "stt": reverse.get(video_id, ""),
@@ -485,6 +586,21 @@ def collect_videos(config: Config) -> list[dict[str, Any]]:
                 "can_approve": state_info["can_approve"],
                 "can_retry_download": state_info["can_retry_download"],
                 "needs_approval": state_info["can_approve"],
+                "manual_action_required": bool(
+                    state_info["can_approve"] or state_info["can_retry_download"]
+                ),
+                "last_strategy": _last_strategy_for(config, meta, video_id),
+                "source_exists": source_exists,
+                "final_exists": final_exists,
+                "ocr_ran": bool(state_sub.get("segments_count") or state_sub.get("mode")),
+                "translation_ran": bool(
+                    state_sub.get("translation_status") in ("ok", "fallback_original")
+                    or state_sub.get("translation_provider")
+                    or state_provider
+                ),
+                "dubbing_ran": bool(dubbing) and bool(dubbing.get("status") or dubbing.get("segments")),
+                "speaker_count": state_speaker_count,
+                "voice_mapping": state_voice_mapping,
                 "notes": state_notes,
                 "warnings": _string_list(dubbing.get("warnings")),
                 "translation_provider": state_provider,

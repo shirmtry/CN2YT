@@ -20,9 +20,9 @@ from .discovery import discover_all
 from .discovery.youtube import canonical_youtube_url, probe_youtube_url
 from .douyin import normalize_douyin_url
 from .downloader import Downloader
-from .dubbing import dub_video
+from .dubbing import DubbingError, dub_video
 from .editor import Editor
-from .errors import DownloadBlockedError, UploadError
+from .errors import DownloadBlockedError, DownloadError, UploadError
 from .license_gate import evaluate_license
 from .localizer import Localizer, sanitize_youtube_text
 from .models import (
@@ -559,8 +559,17 @@ class Pipeline:
         *,
         category: str = "",
         metadata: dict[str, Any] | None = None,
+        reason_code: str | None = None,
+        attempts: list[dict[str, Any]] | None = None,
     ) -> None:
-        self.state.block(candidate.key, status, reason, category=category)
+        self.state.block(
+            candidate.key,
+            status,
+            reason,
+            category=category,
+            reason_code=reason_code,
+            attempts=attempts,
+        )
         if not self.uploader.dry_run:
             return
         row = self.state.get(candidate.key) or {}
@@ -758,18 +767,37 @@ class Pipeline:
             self.state.fail(video_key, f"upload: {exc}", retryable=exc.retryable)
             return "failed"
         except DownloadBlockedError as exc:
-            self.log.warning("Chan %s [%s]: %s", video_key, exc.category, exc)
+            self.log.warning(
+                "Chan %s [%s/%s]: %s",
+                video_key,
+                exc.category,
+                getattr(exc, "reason_code", ""),
+                exc,
+            )
             self._record_block(
                 candidate,
                 exc.status,
                 str(exc),
                 category=exc.category,
                 metadata={"probe": meta.get("probe"), "info": meta.get("info")},
+                reason_code=getattr(exc, "reason_code", "") or None,
+                attempts=getattr(exc, "attempts", None),
             )
             return "blocked"
+        except DownloadError as exc:
+            self.log.error("Tai %s that bai: %s", video_key, exc)
+            self.state.fail(
+                video_key,
+                str(exc),
+                retryable=getattr(exc, "retryable", True),
+                reason_code=getattr(exc, "reason_code", "") or None,
+                attempts=getattr(exc, "attempts", None),
+            )
+            return "failed"
         except Exception as exc:
+            reason_code = "failed_dubbing" if exc.__class__.__name__ == "DubbingError" else None
             self.log.error("Xu ly %s that bai: %s", video_key, exc, exc_info=self.log.isEnabledFor(logging.DEBUG))
-            self.state.fail(video_key, str(exc), retryable=True)
+            self.state.fail(video_key, str(exc), retryable=True, reason_code=reason_code)
             return "failed"
 
     def _pre_download_guard(
@@ -1003,6 +1031,19 @@ class Pipeline:
                         text_src=str(item.get("text_src") or ""),
                         text_translated=str(item.get("text_translated") or ""),
                         confidence=float(item.get("confidence") or 0.0),
+                        effective_start_ms=(
+                            int(item["effective_start_ms"])
+                            if item.get("effective_start_ms") is not None
+                            else None
+                        ),
+                        effective_end_ms=(
+                            int(item["effective_end_ms"])
+                            if item.get("effective_end_ms") is not None
+                            else None
+                        ),
+                        speaker_id=str(item.get("speaker_id") or ""),
+                        speaker_confidence=float(item.get("speaker_confidence") or 0.0),
+                        voice_id=str(item.get("voice_id") or ""),
                     )
                 )
         if not segments:
@@ -1035,6 +1076,11 @@ class Pipeline:
             Path(edited_path).stem + self.config.dubbing.output_suffix + ".mp4"
         )
         self.log.info("Bat dau long tieng: %s -> %s", edited_path, output)
+        existing_mapping: dict[str, Any] | None = None
+        if isinstance(existing, dict):
+            candidate_map = existing.get("voice_mapping") or existing.get("speaker_voice_mapping")
+            if isinstance(candidate_map, dict) and candidate_map.get("speakers"):
+                existing_mapping = candidate_map
         try:
             report = dub_video(
                 Path(edited_path),
@@ -1043,7 +1089,22 @@ class Pipeline:
                 output_path=output,
                 workdir=workdir / "dubbing",
                 logger=self.log,
+                video_id=candidate.video_id,
+                existing_voice_mapping=existing_mapping,
             )
+        except DubbingError as exc:
+            self.log.error("Long tieng that bai: %s", exc)
+            meta["dubbing"] = {
+                "enabled": True,
+                "provider": self.config.dubbing.provider,
+                "voice": self.config.dubbing.voice,
+                "audio_mode": self.config.dubbing.audio_mode,
+                "segments_count": 0,
+                "status": "failed",
+                "error": str(exc)[:500],
+            }
+            self.state.update(candidate.key, meta=meta)
+            raise
         except Exception as exc:
             self.log.error("Long tieng that bai: %s", exc)
             meta["dubbing"] = {
@@ -1055,10 +1116,16 @@ class Pipeline:
                 "status": "failed",
                 "error": str(exc)[:500],
             }
-            return edited_path
+            self.state.update(candidate.key, meta=meta)
+            raise DubbingError(str(exc)) from exc
         meta["dubbing"] = report.as_dict()
         if report.output:
             meta["dubbed_path"] = report.output
+        if report.status == "failed":
+            self.state.update(candidate.key, meta=meta)
+            raise DubbingError(
+                "Long tieng that bai: khong tao duoc audio hoac tat ca phrase loi."
+            )
         if report.status in ("ok", "partial") and report.output:
             self.state.update(
                 candidate.key,

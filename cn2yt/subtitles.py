@@ -52,6 +52,9 @@ class SubtitleSegment:
     effective_end_ms: int | None = None
     bbox: list[int] | None = None
     line_bboxes: list[list[int]] = field(default_factory=list)
+    speaker_id: str = ""
+    speaker_confidence: float = 0.0
+    voice_id: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -64,6 +67,9 @@ class SubtitleSegment:
             "effective_end_ms": self.effective_end_ms,
             "bbox": self.bbox,
             "line_bboxes": self.line_bboxes,
+            "speaker_id": self.speaker_id,
+            "speaker_confidence": round(self.speaker_confidence, 4),
+            "voice_id": self.voice_id,
         }
 
 
@@ -1630,6 +1636,9 @@ def load_segments_file(path: Path) -> list[SubtitleSegment]:
                     ),
                     bbox=bbox,
                     line_bboxes=line_bboxes,
+                    speaker_id=str(item.get("speaker_id") or ""),
+                    speaker_confidence=float(item.get("speaker_confidence") or 0.0),
+                    voice_id=str(item.get("voice_id") or ""),
                 )
             )
         return segments

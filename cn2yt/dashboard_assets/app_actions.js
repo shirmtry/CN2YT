@@ -653,7 +653,8 @@ function openPlayer(id) {
     metaRow('Giới tính nguồn', esc(genderLabel(v.source_gender) || '—')),
     metaRow('Mask / OCR', esc([v.mask_mode, v.ocr_mode].filter(Boolean).join(' · ') || '—')),
     metaRow('Thư mục', esc(v.folder || '—'), 'mono'),
-    metaRow('Batch/Phrase', esc(String(v.phrases_count || 0) + ' phrase · ' + String(v.segments_count || 0) + ' segment'))
+    metaRow('Batch/Phrase', esc(String(v.phrases_count || 0) + ' phrase · ' + String(v.segments_count || 0) + ' segment')),
+    ...(typeof v.speaker_count === 'number' && v.speaker_count > 0 ? [metaRow('Speakers', esc(String(v.speaker_count)))] : [])
   ].join('') + notesBoxHtml(v, 'Ghi chú video');
   $('playerUnder').innerHTML =
     '<div class="modal-actions" style="margin-top:0">' +
@@ -725,6 +726,15 @@ function openDetails(id) {
       mask_mode: v.mask_mode,
       ocr_mode: v.ocr_mode,
       mask_fixed: v.mask_fixed,
+      last_strategy: v.last_strategy || '',
+      source_exists: Boolean(v.source_exists),
+      final_exists: Boolean(v.final_exists),
+      ocr_ran: Boolean(v.ocr_ran),
+      translation_ran: Boolean(v.translation_ran),
+      dubbing_ran: Boolean(v.dubbing_ran),
+      manual_action_required: Boolean(v.manual_action_required),
+      speaker_count: v.speaker_count || 0,
+      voice_mapping: v.voice_mapping || {},
       notes: notesFor(v),
       warnings: warningsFor(v),
       folder: v.folder || '',
@@ -747,12 +757,18 @@ function openDetails(id) {
       metaRow('Dubbing', esc(v.dubbing_status || '—')) +
       metaRow('Mask / OCR', esc([v.mask_mode, v.ocr_mode].filter(Boolean).join(' · ') || '—')) +
       metaRow('Segments / Phrases', esc(String(v.segments_count || 0) + ' segment · ' + String(v.phrases_count || 0) + ' phrase · trim ' + String(v.trimmed_count || 0))) +
+      metaRow('Last strategy', esc(v.last_strategy || '—'), 'mono') +
+      metaRow('Source / Final', esc((v.source_exists ? 'source OK' : 'source missing') + ' · ' + (v.final_exists ? 'final OK' : 'final missing'))) +
+      metaRow('OCR / Dịch / Dubbing', esc((v.ocr_ran ? 'OCR ✓' : 'OCR —') + ' · ' + (v.translation_ran ? 'Dịch ✓' : 'Dịch —') + ' · ' + (v.dubbing_ran ? 'Dubbing ✓' : 'Dubbing —'))) +
+      metaRow('Cần xử lý thủ công', esc(v.manual_action_required ? 'Có' : 'Không')) +
+      metaRow('Speakers', esc(String(v.speaker_count || 0))) +
       metaRow('Cập nhật', esc(v.updated_at || v.created_at || '—')) +
     '</div>' +
     '<div class="detail-section">' + (notes || '<div class="meta-row"><span class="label">Ghi chú</span><span class="value">—</span></div>') + '</div>' +
     '<div class="detail-section"><h4>Thư mục final</h4><div class="meta-row"><span class="value mono">' + esc(v.folder || '—') + '</span></div></div>' +
     '<div class="detail-section"><h4>URL nguồn</h4><div class="meta-row"><span class="value mono">' + esc(v.url || '—') + '</span></div></div>' +
     '<div class="detail-section"><h4>Files trong thư mục final</h4><div class="file-chips">' + files + '</div></div>' +
+    '<div class="detail-section"><h4>Speaker / Voice mapping</h4><pre class="json-box">' + esc(JSON.stringify(v.voice_mapping || {}, null, 2)) + '</pre></div>' +
     '<div class="detail-section"><h4>Metadata (source_info · youtube_metadata · summary)</h4><pre class="json-box">' + esc(pretty) + '</pre></div>' +
     '<div class="modal-actions">' +
       (v.can_approve ? '<button type="button" class="btn small primary" data-action="approve" data-id="' + esc(v.video_id) + '">' + ico('shield') + 'Approve &amp; Chạy tiếp</button>' : '') +

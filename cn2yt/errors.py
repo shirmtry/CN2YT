@@ -10,14 +10,37 @@ class DiscoveryError(PipelineError):
 
 
 class DownloadError(PipelineError):
-    pass
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason_code: str = "",
+        attempts: list[dict] | None = None,
+        retryable: bool = True,
+    ) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+        self.attempts = attempts or []
+        self.retryable = retryable
 
 
 class DownloadBlockedError(DownloadError):
-    """yt-dlp xac dinh video khong the tai vi ly do truy cap/ban quyen."""
+    """Video khong the tai vi ly do truy cap/ban quyen (giu reason_code goc)."""
 
-    def __init__(self, message: str, status: str, category: str) -> None:
-        super().__init__(message)
+    def __init__(
+        self,
+        message: str,
+        status: str,
+        category: str,
+        *,
+        reason_code: str = "",
+        attempts: list[dict] | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            reason_code=reason_code,
+            attempts=attempts,
+        )
         self.status = status
         self.category = category
 

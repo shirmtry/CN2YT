@@ -476,3 +476,57 @@ def test_pipeline_dubs_after_subtitles(tmp_path: Path, monkeypatch) -> None:
         assert row["meta"]["dubbing"]["status"] == "ok"
     finally:
         pipeline.close()
+
+
+
+def test_pipeline_does_not_mark_ready_when_dubbing_failed(tmp_path: Path, monkeypatch) -> None:
+    pipeline = build_pipeline(tmp_path, dry_run=True)
+    pipeline.config.subtitles.enabled = True
+    pipeline.config.dubbing.enabled = True
+    candidate = make_candidate("BV1faildub")
+    from cn2yt.dubbing import DubbingReport
+    from cn2yt.subtitles import SubtitleOutcome, SubtitleSegment
+
+    segment = SubtitleSegment(0, 1000, "你好", "Xin chào")
+
+    def fake_subtitles(video_path, workdir, config, localizer, **kwargs):
+        output = Path(workdir) / "edited_translated.mp4"
+        output.write_bytes(b"vi-video")
+        return SubtitleOutcome(
+            str(output),
+            {
+                "mode": "hardsub_ocr",
+                "source_language": "zh",
+                "target_language": "vi",
+                "segments_count": 1,
+                "translation_provider": "tokenrouter",
+                "translation_status": "ok",
+                "mask_mode": "box_black",
+            },
+            [segment],
+        )
+
+    def fake_dub(video_path, segments, config, **kwargs):
+        return DubbingReport(
+            provider_used="edge",
+            status="failed",
+            audio_mode="duck",
+            voice="vi-VN-NamMinhNeural",
+            segments_count=1,
+            failed_phrases=[],
+        )
+
+    monkeypatch.setattr("cn2yt.orchestrator.process_video_subtitles", fake_subtitles)
+    monkeypatch.setattr("cn2yt.orchestrator.dub_video", fake_dub)
+    try:
+        pipeline.state.add_candidate(candidate)
+        result = pipeline.process(candidate.key)
+        assert result == "failed"
+        row = pipeline.state.get(candidate.key)
+        assert row is not None
+        assert row["status"] == "failed"
+        assert row["meta"]["dubbing"]["status"] == "failed"
+        assert row["meta"]["status_info"]["reason_code"] == "failed_dubbing"
+        assert pipeline.uploader.calls == []
+    finally:
+        pipeline.close()

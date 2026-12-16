@@ -135,7 +135,7 @@ def test_block_and_fail_persist_status_info(tmp_path: Path) -> None:
         state.block(
             candidate.key,
             "blocked_douyin_all_strategies_failed",
-            "yt-dlp: Failed to decrypt with DPAPI | avd: datacenter_ip_walled",
+            "avd: datacenter_ip_walled (chain=['douyin'])",
             category="douyin",
         )
         row = state.get(candidate.key)
@@ -164,3 +164,14 @@ def test_block_and_fail_persist_status_info(tmp_path: Path) -> None:
         assert failed is not None
         assert failed["meta"]["status_info"]["reason_code"] == "failed"
         assert failed["meta"]["status_info"]["can_retry_download"] is True
+
+        state.block(
+            candidate.key,
+            "blocked_douyin_all_strategies_failed",
+            "yt-dlp: ERROR: Failed to decrypt with DPAPI",
+            category="douyin",
+            reason_code="blocked_cookie_decrypt_failed",
+        )
+        row = state.get(candidate.key)
+        assert row is not None
+        assert row["meta"]["status_info"]["reason_code"] == "blocked_cookie_decrypt_failed"

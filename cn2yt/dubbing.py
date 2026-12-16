@@ -21,8 +21,14 @@ import requests
 
 from .config import Config, DubbingConfig, OpenAICompatibleTTSConfig
 from .errors import PipelineError
-from .gender_detection import detect_gender
 from .subtitles import SubtitleSegment
+from .voice_engine import (
+    VoiceAssignmentError,
+    analyze_segment_pitches,
+    assign_speakers_from_features,
+    assign_voices_to_speakers,
+    validate_voice_id,
+)
 
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
@@ -49,14 +55,20 @@ class DubbingSegmentInfo:
     trimmed: bool = False
     voice_used: str = ""
     cached: bool = False
+    speaker_id: str = ""
+    speaker_confidence: float = 0.0
+    segment_id: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
             "index": self.index,
+            "segment_id": self.segment_id or f"seg_{self.index:04d}",
             "start_ms": self.start_ms,
             "end_ms": self.end_ms,
             "text": self.text,
+            "text_vi": self.text,
             "provider": self.provider,
+            "tts_provider": self.provider,
             "tts_duration_ms": self.tts_duration_ms,
             "target_ms": self.target_ms,
             "speed": round(self.speed, 4),
@@ -67,6 +79,9 @@ class DubbingSegmentInfo:
             "cascade_shift_ms": self.cascade_shift_ms,
             "trimmed": self.trimmed,
             "voice_used": self.voice_used,
+            "voice_id": self.voice_used,
+            "speaker_id": self.speaker_id,
+            "speaker_confidence": round(self.speaker_confidence, 4),
             "cached": self.cached,
         }
 
@@ -109,6 +124,12 @@ class DubbingReport:
     warnings: list[str] = field(default_factory=list)
     segments: list[DubbingSegmentInfo] = field(default_factory=list)
     failed_phrases: list[DubbingPhraseFailure] = field(default_factory=list)
+    speaker_count: int = 0
+    speakers: dict[str, dict[str, Any]] = field(default_factory=dict)
+    voice_mapping: dict[str, Any] = field(default_factory=dict)
+    unique_speech_speaker_count: int = 0
+    unique_speech_voice_count: int = 0
+    detection_method: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -127,6 +148,13 @@ class DubbingReport:
             "failed_phrases": [item.as_dict() for item in self.failed_phrases],
             "cascade_shift_ms": self.cascade_shift_ms,
             "voice_fallback_used": self.voice_fallback_used,
+            "speaker_count": self.speaker_count,
+            "speakers": self.speakers,
+            "voice_mapping": self.voice_mapping,
+            "speaker_voice_mapping": self.voice_mapping,
+            "unique_speech_speaker_count": self.unique_speech_speaker_count,
+            "unique_speech_voice_count": self.unique_speech_voice_count,
+            "detection_method": self.detection_method,
             "status": self.status,
             "warnings": self.warnings,
         }
@@ -356,8 +384,13 @@ def tts_cache_path(
     text: str,
     voice: str,
     rate: str,
+    *,
+    video_id: str = "",
+    segment_id: str = "",
+    speaker_id: str = "",
 ) -> Path:
-    digest = hashlib.sha256(f"{text}\0{voice}\0{rate}".encode("utf-8")).hexdigest()
+    key_parts = [video_id, segment_id, speaker_id, provider_name, voice, text, rate]
+    digest = hashlib.sha256("\0".join(key_parts).encode("utf-8")).hexdigest()
     return Path(config.app.workdir) / "_tts_cache" / provider_name / f"{digest}.mp3"
 
 
@@ -389,10 +422,22 @@ def _synthesize_with_cache(
     logger: logging.Logger,
     *,
     max_attempts: int | None = None,
+    video_id: str = "",
+    segment_id: str = "",
+    speaker_id: str = "",
 ) -> tuple[int, bool]:
     cfg = config.dubbing
     rate = _tts_rate_for_provider(config, provider_name, text)
-    cache_path = tts_cache_path(config, provider_name, text, voice, rate)
+    cache_path = tts_cache_path(
+        config,
+        provider_name,
+        text,
+        voice,
+        rate,
+        video_id=video_id,
+        segment_id=segment_id,
+        speaker_id=speaker_id,
+    )
     if (
         cfg.tts_cache_enabled
         and cache_path.is_file()
@@ -423,6 +468,12 @@ def _write_dubbing_report(report: DubbingReport, directory: Path) -> Path:
             json.dumps(report.as_report_dict(), ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+        if report.voice_mapping:
+            mapping_path = Path(directory) / "speaker_voice_mappings.json"
+            mapping_path.write_text(
+                json.dumps(report.voice_mapping, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
     except OSError as exc:
         logging.getLogger("cn2yt.dubbing").warning(
             "Khong ghi duoc dubbing_report.json: %s", exc
@@ -521,27 +572,28 @@ def merge_phrase_segments(
 ) -> list[SubtitleSegment]:
     ordered = sorted(segments, key=lambda segment: segment.start_ms)
     options = config.phrase_merge
-    if not options.enabled or len(ordered) < 2:
-        return [
-            SubtitleSegment(
-                segment.start_ms,
-                segment.end_ms,
-                segment.text_src,
-                segment.text_translated,
-                segment.confidence,
-            )
-            for segment in ordered
-        ]
-
-    merged: list[SubtitleSegment] = []
-    for segment in ordered:
-        candidate = SubtitleSegment(
+    def clone(segment: SubtitleSegment) -> SubtitleSegment:
+        return SubtitleSegment(
             segment.start_ms,
             segment.end_ms,
             segment.text_src,
             segment.text_translated,
             segment.confidence,
+            segment.effective_start_ms,
+            segment.effective_end_ms,
+            list(segment.bbox) if segment.bbox else None,
+            [list(box) for box in segment.line_bboxes],
+            segment.speaker_id,
+            segment.speaker_confidence,
+            segment.voice_id,
         )
+
+    if not options.enabled or len(ordered) < 2:
+        return [clone(segment) for segment in ordered]
+
+    merged: list[SubtitleSegment] = []
+    for segment in ordered:
+        candidate = clone(segment)
         if not merged:
             merged.append(candidate)
             continue
@@ -549,8 +601,14 @@ def merge_phrase_segments(
         gap_ms = candidate.start_ms - previous.end_ms
         combined_text = _join_phrase(previous.text_translated, candidate.text_translated)
         combined_duration = candidate.end_ms - previous.start_ms
+        same_speaker = (
+            not previous.speaker_id
+            or not candidate.speaker_id
+            or previous.speaker_id == candidate.speaker_id
+        )
         if (
-            gap_ms <= options.max_gap_ms
+            same_speaker
+            and gap_ms <= options.max_gap_ms
             and combined_duration <= options.max_duration_ms
             and len(combined_text) <= options.max_chars
             and candidate.start_ms >= previous.start_ms
@@ -559,6 +617,13 @@ def merge_phrase_segments(
             previous.text_translated = combined_text
             previous.text_src = _join_phrase(previous.text_src, candidate.text_src)
             previous.confidence = min(previous.confidence, candidate.confidence)
+            previous.speaker_confidence = min(
+                previous.speaker_confidence or candidate.speaker_confidence,
+                candidate.speaker_confidence or previous.speaker_confidence,
+            )
+            if not previous.speaker_id:
+                previous.speaker_id = candidate.speaker_id
+                previous.voice_id = candidate.voice_id
             continue
         merged.append(candidate)
     return merged
@@ -975,6 +1040,9 @@ def dub_video(
     workdir: str | Path | None = None,
     source_gender: str | None = None,
     logger: logging.Logger | None = None,
+    video_id: str = "",
+    existing_voice_mapping: dict[str, Any] | None = None,
+    remap_voices: bool = False,
 ) -> DubbingReport:
     log = (logger or logging.getLogger("cn2yt.dubbing")).getChild("dub")
     cfg = config.dubbing
@@ -985,42 +1053,84 @@ def dub_video(
         video.stem + cfg.output_suffix + ".mp4"
     )
     video_ms = probe_duration_ms(video, config.editor.ffprobe_path)
+    base_workdir = Path(workdir) if workdir else config.app.workdir / "dubbing" / video.stem
+    base_workdir.mkdir(parents=True, exist_ok=True)
+    video_key_id = str(video_id or video.stem)
     raw_participants = [
         segment for segment in segments if (segment.text_translated or "").strip()
     ]
+
+    speaker_info: dict[str, Any] = {
+        "speaker_count": 0,
+        "detection_method": "none",
+        "speakers": {},
+        "assignments": [],
+        "warnings": [],
+    }
+    if raw_participants:
+        features = analyze_segment_pitches(
+            video, raw_participants, config, base_workdir, log
+        )
+        speaker_info = assign_speakers_from_features(features)
+        for segment, assignment in zip(raw_participants, speaker_info.get("assignments", [])):
+            segment.speaker_id = str(assignment.get("speaker_id") or "speaker_01")
+            segment.speaker_confidence = float(assignment.get("speaker_confidence") or 0.0)
     participants = merge_phrase_segments(raw_participants, cfg)
     phrases_merged = max(0, len(raw_participants) - len(participants))
     participants = align_segments(participants, cfg, video_ms)
-    base_workdir = Path(workdir) if workdir else config.app.workdir / "dubbing" / video.stem
-    base_workdir.mkdir(parents=True, exist_ok=True)
-    if not cfg.voice.strip():
-        if not source_gender:
-            gender_wav = base_workdir / "gender_source.wav"
-            if _extract_audio_for_gender(video, gender_wav, config.editor.ffmpeg_path):
-                source_gender = detect_gender(gender_wav, log)
-            else:
-                source_gender = "unknown"
-                log.warning("Khong extract duoc audio de detect gender.")
-        voice = cfg.voice_map.get(source_gender or "unknown") or cfg.voice_map.get(
-            "unknown", "vi-VN-NamMinhNeural"
+    try:
+        voice_mapping = assign_voices_to_speakers(
+            video_key_id,
+            speaker_info,
+            config,
+            existing_mapping=existing_voice_mapping,
+            remap_voices=remap_voices,
         )
-    else:
-        voice = cfg.voice
-        source_gender = source_gender or "unknown"
+    except VoiceAssignmentError as exc:
+        raise DubbingError(str(exc)) from exc
+    speaker_map = voice_mapping.get("speakers") if isinstance(voice_mapping.get("speakers"), dict) else {}
+    primary_voice = ""
+    if speaker_map:
+        primary_voice = str(next(iter(speaker_map.values())).get("voice_id") or "")
+    if not primary_voice:
+        primary_voice = str(cfg.voice or cfg.voice_map.get("unknown") or "vi-VN-NamMinhNeural")
+    for segment in participants:
+        sid = segment.speaker_id or "speaker_01"
+        segment.speaker_id = sid
+        entry = speaker_map.get(sid) if isinstance(speaker_map.get(sid), dict) else {}
+        segment.voice_id = str(entry.get("voice_id") or primary_voice)
+    detected_gender = "unknown"
+    speaker_one = speaker_map.get("speaker_01") if isinstance(speaker_map.get("speaker_01"), dict) else {}
+    if speaker_one:
+        detected_gender = str(speaker_one.get("detected_gender") or speaker_one.get("gender") or "unknown")
+    if source_gender is None:
+        source_gender = detected_gender if detected_gender in ("male", "female") else "unknown"
     report = DubbingReport(
-        voice=voice,
+        voice=primary_voice,
         source_gender=source_gender or "unknown",
         audio_mode=cfg.audio_mode,
         segments_count=len(participants),
         segments_before_merge=len(raw_participants),
         phrases_merged=phrases_merged,
+        speaker_count=int(voice_mapping.get("speaker_count") or 0),
+        speakers=dict(speaker_map),
+        voice_mapping=dict(voice_mapping),
+        detection_method=str(voice_mapping.get("detection_method") or ""),
     )
+    for warning in [*speaker_info.get("warnings", []), *voice_mapping.get("warnings", [])]:
+        if warning and warning not in report.warnings:
+            report.warnings.append(str(warning))
     if not participants:
         report.status = "no_segments"
         report.warnings.append("Khong co segment da dich de long tieng.")
         log.warning("Dubbing bo qua: khong co segment.")
         _write_dubbing_report(report, base_workdir)
         return report
+    if cfg.tts_voice_fallback:
+        report.warnings.append(
+            "Bo qua tts_voice_fallback (doi giong nu/nu) de bao dam moi speaker giu "
+            "mot voice nhat quan trong suot video."
+        )
 
     tts_dir = base_workdir / "tts"
     tts_dir.mkdir(parents=True, exist_ok=True)
@@ -1065,7 +1175,18 @@ def dub_video(
         providers_tried: list[str] = []
         error_details: list[str] = []
         cached = False
-        voice_used = voice
+        segment_id = f"seg_{index:04d}"
+        speaker_id = segment.speaker_id or "speaker_01"
+        segment_voice = (
+            segment.voice_id
+            or (speaker_map.get(speaker_id).get("voice_id") if isinstance(speaker_map.get(speaker_id), dict) else "")
+            or primary_voice
+        )
+        if not validate_voice_id(segment_voice, cfg.provider):
+            raise DubbingError(
+                f"Voice ID khong hop le cho speaker {speaker_id}: {segment_voice}"
+            )
+        voice_used = segment_voice
         phrase_ready = False
         if mp3_path.is_file() and mp3_path.stat().st_size > 0:
             chosen = cfg.provider
@@ -1073,7 +1194,7 @@ def dub_video(
         else:
             for provider_name in providers:
                 provider_voice = (
-                    voice if provider_name == "edge" else cfg.openai_compatible.voice
+                    segment_voice if provider_name == "edge" else cfg.openai_compatible.voice
                 )
                 providers_tried.append(provider_name)
                 try:
@@ -1086,6 +1207,9 @@ def dub_video(
                         mp3_path,
                         config,
                         log,
+                        video_id=video_key_id,
+                        segment_id=segment_id,
+                        speaker_id=speaker_id,
                     )
                     chosen = provider_name
                     voice_used = provider_voice
@@ -1118,60 +1242,19 @@ def dub_video(
                             last_error,
                         )
         if not phrase_ready and cfg.tts_voice_fallback:
-            fallback_voice = _fallback_voice(cfg, voice)
-            if fallback_voice and fallback_voice != voice:
-                log.warning(
-                    "TTS phrase %s van fail; thu voice du phong (primary=%s -> fallback=%s)",
-                    index,
-                    voice,
-                    fallback_voice,
-                )
-                providers_tried.append("edge_fallback_voice")
-                try:
-                    provider = make_provider("edge", cfg, log)
-                    _retries_used, cached = _synthesize_with_cache(
-                        provider,
-                        "edge",
-                        text,
-                        fallback_voice,
-                        mp3_path,
-                        config,
-                        log,
-                        max_attempts=cfg.tts_fallback_voice_attempts,
-                    )
-                    chosen = "edge"
-                    voice_used = fallback_voice
-                    report.voice_fallback_used = True
-                    phrase_ready = True
-                    log.info(
-                        "TTS phrase %s thanh cong voi voice du phong %s",
-                        index,
-                        fallback_voice,
-                    )
-                except Exception as exc:
-                    code = _tts_error_code(exc)
-                    retries_used = int(getattr(exc, "retries", 1) or 1)
-                    retries_total += retries_used
-                    last_code = code
-                    last_error = str(exc)
-                    error_details.append(f"edge_fallback_voice/{code}: {last_error[:240]}")
-                    warnings.append(
-                        f"phrase {index} fallback voice ({code}): {last_error[:300]}"
-                    )
-                    log.warning(
-                        "TTS phrase %s voice du phong loi code=%s retries=%s: %s",
-                        index,
-                        code,
-                        retries_used,
-                        last_error,
-                    )
+            log.warning(
+                "TTS phrase %s fail; KHONG doi voice du phong de giu nhat quan speaker %s (%s).",
+                index,
+                speaker_id,
+                segment_voice,
+            )
         if not phrase_ready and cfg.tts_final_retry_delay_ms > 0:
             delay_seconds = cfg.tts_final_retry_delay_ms / 1000.0
             log.warning(
                 "TTS phrase %s van fail; cho %.0fs va thu lai lan cuoi (voice=%s)",
                 index,
                 delay_seconds,
-                voice,
+                segment_voice,
             )
             time.sleep(delay_seconds)
             providers_tried.append("edge_final_retry")
@@ -1181,14 +1264,17 @@ def dub_video(
                     provider,
                     "edge",
                     text,
-                    voice,
+                    segment_voice,
                     mp3_path,
                     config,
                     log,
                     max_attempts=1,
+                    video_id=video_key_id,
+                    segment_id=segment_id,
+                    speaker_id=speaker_id,
                 )
                 chosen = "edge"
-                voice_used = voice
+                voice_used = segment_voice
                 phrase_ready = True
                 log.info("TTS phrase %s thanh cong sau lan thu lai cuoi", index)
             except Exception as exc:
@@ -1280,24 +1366,34 @@ def dub_video(
                 trimmed=trimmed,
                 voice_used=voice_used,
                 cached=cached,
+                speaker_id=speaker_id,
+                speaker_confidence=segment.speaker_confidence,
+                segment_id=segment_id,
             )
         )
         log.info(
-            "TTS %s/%s | %s | tts=%.2fs target=%.2fs speed=%.2f overflow=%sms "
-            "shift=%sms trimmed=%s voice=%s cached=%s",
+            "TTS %s/%s | %s | speaker=%s voice=%s | tts=%.2fs target=%.2fs speed=%.2f "
+            "overflow=%sms shift=%sms trimmed=%s cached=%s",
             index,
             len(participants),
             chosen,
+            speaker_id,
+            voice_used,
             tts_ms / 1000,
             target_ms / 1000,
             speed,
             overflow_ms,
             shift_ms,
             trimmed,
-            voice_used,
             cached,
         )
 
+    report.unique_speech_speaker_count = len(
+        {seg.speaker_id for seg in report.segments if seg.speaker_id}
+    )
+    report.unique_speech_voice_count = len(
+        {seg.voice_used for seg in report.segments if seg.voice_used}
+    )
     if not segment_wavs:
         report.status = "failed"
         report.provider_used = "none"

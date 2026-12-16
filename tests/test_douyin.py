@@ -22,6 +22,20 @@ from cn2yt.errors import DownloadBlockedError
 from cn2yt.models import STATUS_BLOCKED_DOUYIN_ALL_STRATEGIES_FAILED, Candidate
 
 
+def _make_valid_mp4(path: Path) -> Path:
+    import cv2
+    import numpy as np
+
+    writer = cv2.VideoWriter(
+        str(path), cv2.VideoWriter_fourcc(*"mp4v"), 10, (160, 90)
+    )
+    for i in range(12):
+        frame = np.full((90, 160, 3), (30 + i * 5, 80, 140), dtype=np.uint8)
+        writer.write(frame)
+    writer.release()
+    return path
+
+
 def test_normalize_modal_id_to_video() -> None:
     expected = "https://www.douyin.com/video/7718094648614456630"
     assert (
@@ -76,7 +90,7 @@ def test_run_avd_parses_json_and_moves_artifact(tmp_path: Path, monkeypatch) -> 
     nested = dest / "douyin"
     nested.mkdir(parents=True)
     artifact = nested / "7126745726494821640.mp4"
-    artifact.write_bytes(b"video")
+    _make_valid_mp4(artifact)
 
     def fake_run(command, **kwargs):
         return subprocess.CompletedProcess(
@@ -99,6 +113,16 @@ def test_run_avd_parses_json_and_moves_artifact(tmp_path: Path, monkeypatch) -> 
 
     monkeypatch.setattr("cn2yt.douyin.avd_executable", lambda: "avd")
     monkeypatch.setattr("cn2yt.douyin.subprocess.run", fake_run)
+    monkeypatch.setattr(
+        "cn2yt.douyin.validate_media_file",
+        lambda path, **kwargs: {
+            "valid": True,
+            "reason_code": "",
+            "reason": "ok",
+            "size_bytes": Path(path).stat().st_size,
+            "sha256": "abc",
+        },
+    )
     result = _run_avd("https://www.douyin.com/video/1", dest, logging.getLogger("test"))
 
     assert result.ok is True
@@ -115,7 +139,7 @@ def test_douyin_avd_success_writes_info(tmp_path: Path, monkeypatch) -> None:
     def fake_strategy(url, workdir, cfg, logger):
         workdir.mkdir(parents=True, exist_ok=True)
         path = workdir / "7126745726494821640.mp4"
-        path.write_bytes(b"video")
+        _make_valid_mp4(path)
         return DouyinResult(
             ok=True,
             provider="avd",
