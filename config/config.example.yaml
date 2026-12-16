@@ -1,0 +1,315 @@
+# =============================================================================
+# Cau hinh pipeline CN -> YouTube
+# Copy file nay thanh config/config.yaml roi chinh sua.
+# Moi duong dan tuong doi duoc tinh tu thu muc goc cua project.
+# Bien moi truong ho tro cu phap ${TEN_BIEN} hoac ${TEN_BIEN:-mac_dinh}.
+# =============================================================================
+
+app:
+  workdir: "data/work"
+  library_dir: "data/library"
+  log_level: "INFO"                 # DEBUG | INFO | WARNING | ERROR
+  language: "vi"
+  timezone: "Asia/Ho_Chi_Minh"
+  max_videos_per_run: 5             # so video xu ly toi da moi lan chay
+  cleanup_after_upload: true        # xoa file nguon/trung gian sau khi dang thanh cong
+  keep_source: false                # true = giu lai video goc trong workdir
+
+discovery:
+  keywords:
+    - "美食制作"
+    - "科技评测"
+  # Danh sach kenh/space can theo doi. Ho tro URL day du, vi du:
+  #   https://space.bilibili.com/123456
+  #   https://www.douyin.com/user/MS4wLjABAAAA...
+  #   https://www.xiaohongshu.com/user/profile/xxxx
+  channels: []
+  feed_file: ""                     # file text/JSON chua URL video thu cong (moi dong 1 URL)
+  min_views: 10000
+  max_age_days: 30
+  per_source_limit: 10
+  request_delay_seconds: 2
+  cookies:
+    bilibili: ""                    # duong dan cookies.txt (Netscape) neu can
+    douyin: ""
+    xiaohongshu: ""
+    kuaishou: ""
+  sources:
+    # Bilibili REST API (search/type) - tu ky WBI, loc theo view/thoi gian.
+    - platform: "bilibili"
+      enabled: true
+      max_results: 10
+      min_views: 10000
+      order: "pubdate"              # pubdate | totalrank | click | stow
+    # Tim kiem qua yt-dlp (ho tro bilisearch). Chi bat khi extractor tuong ung hoat dong.
+    - platform: "bilisearch"
+      enabled: false
+      max_results: 5
+      search_prefix: "bilisearch"
+    # Douyin/Xiaohongshu/Kuaishou KHONG co search extractor on dinh trong yt-dlp.
+    # Hay dung channels/feed_file de theo doi kenh cu the.
+    - platform: "douyin"
+      enabled: false
+      max_results: 5
+
+downloader:
+  format: "bestvideo[height<=1080]+bestaudio/best"
+  merge_output_format: "mp4"
+  cookies_file: ""                  # cookie dung chung; uu tien cookies rieng theo platform
+  cookies_from_browser: "chrome"    # vd: "chrome" / "firefox:default" (yt-dlp --cookies-from-browser)
+  retries: 3
+  fragment_retries: 3
+  socket_timeout: 30
+  timeout_seconds: 1800
+  max_filesize_mb: 0                # 0 = khong gioi han
+  write_thumbnail: true
+  write_subs: false                 # tai phu de goc (neu nen tang co) de burn vao video
+  sub_langs: "zh.*,en.*"
+  ytdlp_path: ""                    # de trong = tu tim yt-dlp trong PATH hoac module
+  extra_args: []
+
+douyin:
+  enabled: true
+  cookies_from_browser: "chrome"    # uu tien cao nhat: yt-dlp + cookie browser
+  cookies_file: ""                  # cookies.txt neu co; uu tien hon browser
+  prefer_mp4: true
+  allow_low_quality_fallback: true
+  timeout_seconds: 120
+
+subtitles:
+  enabled: true
+  mode: "hardsub"                   # hardsub | softsub | both | auto
+  ocr_engine: "rapidocr"            # rapidocr | paddleocr
+  ocr_mode: "subtitle_only"         # subtitle_only (chi OCR subtitle_band) | full_frame
+  ocr_sample_fps: 3
+  ocr_region: "bottom"
+  ocr_bottom_ratio: 0.42
+  subtitle_band_ratio: 0.42         # 0.35-0.42 chieu cao phia duoi content rect
+  ocr_band_mode: "ratio"            # ratio | auto
+  ocr_preprocess: "clahe"           # clahe | adaptive | none
+  ocr_min_confidence: 0.7
+  ocr_temporal_min_frames: 2
+  ocr_max_line_height_ratio: 0.14
+  ocr_upscale_min_height_px: 20
+  ocr_upscale_factor: 1.5
+  ocr_debug: true
+  merge_gap_ms: 180
+  phrase_merge_enabled: true
+  phrase_merge_gap_ms: 400
+  phrase_max_chars: 60
+  phrase_merge_max_duration_ms: 3000
+  target_language: "vi"             # vi | en | zh ...
+  mask_original: true
+  mask_mode: "box_blur_feather"     # box_blur_feather | box_blur | color_match | inpaint | auto | box_black | none
+  mask_box_height_ratio: 0.16
+  mask_box_bottom_margin_ratio: 0.02
+  mask_opacity: 1.0
+  mask_from_ocr_bbox: true
+  mask_bbox_padding_px: 12
+  mask_feather_px: 12
+  mask_blur_sigma: 12.0
+  mask_clamp_max_height_ratio: 0.4
+  mask_color_match_opacity: 0.95
+  mask_auto_variance_threshold: 240.0
+  mask_inpaint_radius: 3
+  mask_use_content_rect_fallback: true
+  subtitle_placement: "auto"           # auto | content_bottom | letterbox_bottom
+  verify_after_burn: true
+  verify_sample_frames: 4
+  ass_font: "Arial"
+  ass_font_size: 48
+  ass_primary_color: "&H00FFFFFF"
+  ass_outline_color: "&H00000000"
+  ass_outline: 3
+  ass_shadow: 0
+  ass_margin_v: 40
+
+dubbing:
+  enabled: true
+  provider: "edge"                     # edge | openai_compatible | rvc | xtts
+  fallback_providers: ["openai_compatible"]
+  voice: ""                            # rong = auto theo voice_map/source_gender
+  voice_map:
+    male: "vi-VN-NamMinhNeural"
+    female: "vi-VN-HoaiMyNeural"
+    unknown: "vi-VN-NamMinhNeural"
+  rate: "+0%"
+  pitch: "+0Hz"
+  audio_mode: "demucs"                 # duck | replace | demucs
+  duck_original_volume: 0.06
+  tts_volume: 1.0
+  max_speedup: 1.15
+  min_speedup: 0.95
+  allow_overflow: true
+  overflow_max_ms: 400
+  trim_fade_ms: 200
+  silence_pad_ms: 120
+  segment_rebalance: true
+  phrase_merge:
+    enabled: true                      # gop cac cue ngan lien tiep thanh 1 phrase TTS
+    max_gap_ms: 350                    # chi gop khi khoang trong giua 2 cue <= 350ms
+    max_duration_ms: 7000              # gioi han do dai 1 phrase
+    max_chars: 120                     # gioi han ky tu 1 phrase
+    cascade_max_shift_ms: 1500         # tong do tre toi da khi day cac cue phia sau
+  tts_normalize_lufs: -16.0
+  tts_true_peak: -1.5
+  tts_lra: 11.0
+  tts_compressor: true
+  tts_retry_attempts: 5                # so lan retry Edge TTS (exponential backoff + jitter)
+  tts_retry_base_ms: 2000              # backoff co so 2s
+  tts_retry_max_ms: 30000              # backoff toi da 30s
+  tts_final_retry_delay_ms: 60000      # cho 60s va thu lai lan cuoi truoc khi danh dau phrase loi
+  tts_voice_fallback: true             # cho phep thu voice du phong (nam <-> nu) khi Edge TTS fail
+  tts_fallback_voice_attempts: 3
+  tts_cache_enabled: true              # cache TTS theo hash(text+voice+rate)
+  edge_ssml_breaks: true
+  demucs_model: "htdemucs"
+  demucs_device: "cpu"
+  output_suffix: "_dubbed_vi"
+  openai_compatible:
+    api_key: ""                        # uu tien TOKENROUTER_API_KEY/OPENAI_API_KEY
+    base_url: "https://api.tokenrouter.com/v1"
+    model: "tts-1"
+    voice: "alloy"
+    timeout_seconds: 60
+  rvc:
+    enabled: false
+    model_male: ""
+    model_female: ""
+    index_male: ""
+    index_female: ""
+    pitch: 0
+    index_rate: 0.5
+    f0_method: "rmvpe"
+  xtts:
+    enabled: false
+    model_path: ""
+    speaker_wav: ""
+    language: "vi"
+
+editor:
+  enabled: true
+  mode: "pad"                       # pad (giu khung hinh, them vien) | crop | none
+  width: 1920
+  height: 1080
+  fps: 30
+  speed: 1.03                       # >1 nhanh hon, 1.0 = giu nguyen
+  audio_normalize: true
+  loudnorm: "I=-16:TP=-1.5:LRA=11"
+  delogo: []                        # vi du: [{x: 10, y: 10, w: 120, h: 60}]
+  subtitles: ""                     # de trong; pipeline dich phu de o module subtitles
+  crf: 20
+  preset: "veryfast"
+  video_codec: "libx264"
+  audio_codec: "aac"
+  audio_bitrate: "192k"
+  trim_start: 0
+  max_duration_seconds: 0           # 0 = khong cat
+  extra_filters: []                 # filter FFmpeg bo sung, noi vao chuoi video
+  extra_args: []
+  ffmpeg_path: "ffmpeg"
+  ffprobe_path: "ffprobe"
+
+localize:
+  provider: "tokenrouter"           # tokenrouter | google | openai | auto | none
+  fallback_providers: ["google", "none"]
+  target_language: "en"
+  tokenrouter:
+    api_key: ""                     # uu tien env TOKENROUTER_API_KEY
+    base_url: "https://api.tokenrouter.com/v1"
+    model: "deepseek/deepseek-v4.1-flash-1017-free"
+    temperature: 0.3
+    timeout_seconds: 60
+    max_retries: 4
+    requests_per_minute: 25
+    batch_size: 15
+    batch_char_limit: 4000
+    max_title_chars: 100
+    max_description_chars: 5000
+    max_tags: 15
+    max_tag_chars: 30
+  openai:
+    api_key_env: "OPENAI_API_KEY"
+    base_url: "https://api.openai.com/v1"
+    model: "gpt-4o-mini"
+    timeout_seconds: 60
+  hashtags:
+    mode: "hybrid"                  # local | llm | hybrid | none
+    count: 12
+    always_include: []
+    blocklist: ["sex", "porn", "18+"]
+  title_suffix: ""
+  max_title_length: 100
+  max_description_length: 5000
+  max_tags: 15
+  max_tag_chars: 30
+  include_source_credit: true
+  description_template: |
+    {description}
+
+    ---
+    Nguon goc: {source_url}
+    Tac gia: {author}
+    {license_note}
+
+    {hashtags}
+
+youtube:
+  enabled: true                    # cho phep probe/tai nguon YouTube truc tiep
+  cookies_file: ""                 # cookies.txt (Netscape) khi video can dang nhap/BOT_CHECK
+  po_token_provider: ""            # vd: bgutil-http hoac youtubepot-bgutilhttp:base_url=http://127.0.0.1:4416
+  allow_bot_check_retry: false     # KHONG nen bat; mac dinh fail-fast khi BOT_CHECK
+  max_probe_retries: 1             # retry co gioi han cho loi mang/unknown (khong ap dung BOT_CHECK)
+  client_secret_file: "secrets/client_secret.json"
+  token_file: "data/token.json"
+  privacy_status: "private"         # private | unlisted | public
+  category_id: "22"                 # 22 = People & Blogs
+  made_for_kids: false
+  default_language: "en"
+  default_audio_language: "zh"
+  dry_run: true                     # true = khong goi API, chi ghi manifest de kiem tra
+  upload_thumbnail: true
+  retries: 3
+  daily_upload_limit: 6
+
+legal:
+  require_license: true             # BAT BUOC xac minh giay phep truoc khi dang
+  allow_platform_default_license: false
+  allowlisted_licenses:
+    - "Creative Commons Attribution license (reuse allowed)"
+    - "Creative Commons Attribution-ShareAlike License"
+    - "Creative Commons Attribution license"
+  allowlisted_uploaders: []         # ten/ID tac gia da duoc phep
+  allowlisted_platforms: []         # platform duoc coi la co phep (chi dung khi chac chan)
+  blocked_keywords: []
+  blocked_uploaders: []
+
+state:
+  db_path: "data/state.sqlite3"
+
+scheduler:
+  mode: "interval"                  # cron | interval
+  cron: "0 */6 * * *"               # 6 gio/lan neu mode=cron (can croniter)
+  interval_minutes: 360
+
+cleanup:
+  enabled: true
+  mode: "after_success"             # never | after_dry_run | after_success | manual_only
+  keep_final_in: "data/final"
+  delete_raw_video: true
+  delete_subtitles: true
+  delete_raw_metadata: true
+  delete_thumbnail_source: false    # false = giu thumbnail cho upload
+  delete_work_dir: true
+  delete_temp_files: true
+  keep_audit_log: true              # state.db khong bao gio bi cleanup xoa
+  keep_upload_manifests: true       # data/upload_manifests khong bi xoa
+  keep_debug_files: true            # giu segments.json, dubbing_report.json, subs.* trong final
+  numbered_final: true              # dat ten 1__<id>, 2__<id>...
+  retention_days: 0                 # 0 = xoa ngay; >0 = chi xoa file cu hon N ngay
+
+dashboard:
+  enabled: true
+  host: "127.0.0.1"
+  port: 8765
+  refresh_seconds: 5

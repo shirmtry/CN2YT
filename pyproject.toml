@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cn2yt"
+version = "0.1.0"
+description = "Pipeline tu dong thu thap video Trung Quoc, xu ly FFmpeg va dang len YouTube"
+requires-python = ">=3.10"
+dependencies = [
+  "PyYAML>=6.0.2",
+  "requests>=2.32.3",
+  "yt-dlp>=2025.1.15",
+  "deep-translator>=1.11.4",
+  "python-dotenv>=1.0.1",
+  "croniter>=2.0.7",
+  "google-api-python-client>=2.158.0",
+  "google-auth-oauthlib>=1.2.1",
+  "google-auth-httplib2>=0.2.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.3.0"]
+
+[project.scripts]
+cn2yt = "cn2yt.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["cn2yt*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

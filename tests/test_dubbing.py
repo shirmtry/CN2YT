@@ -1,0 +1,467 @@
+from __future__ import annotations
+
+import json
+import logging
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from cn2yt.config import Config
+from cn2yt.dubbing import (
+    DubbingError,
+    EdgeTTSProvider,
+    OpenAICompatibleTTSProvider,
+    TTSProvider,
+    _synthesize_with_cache,
+    build_dub_track,
+    compute_speedup,
+    dub_video,
+    merge_phrase_segments,
+    mix_audio,
+    prepare_segment_audio,
+)
+from cn2yt.subtitles import SubtitleSegment, load_segments_file, write_segments_json
+
+
+def make_config(tmp_path: Path, *, audio_mode: str = "duck", provider: str = "edge") -> Config:
+    raw = {
+        "discovery": {"keywords": ["x"]},
+        "app": {
+            "workdir": str(tmp_path / "work"),
+            "library_dir": str(tmp_path / "library"),
+        },
+        "state": {"db_path": str(tmp_path / "state.sqlite3")},
+        "editor": {"ffmpeg_path": "ffmpeg", "ffprobe_path": "ffprobe"},
+        "dubbing": {
+            "enabled": True,
+            "provider": provider,
+            "fallback_providers": ["openai_compatible"],
+            "voice": "vi-VN-NamMinhNeural",
+            "audio_mode": audio_mode,
+            "duck_original_volume": 0.12,
+            "tts_volume": 1.0,
+            "max_speedup": 1.4,
+            "silence_pad_ms": 80,
+            "openai_compatible": {
+                "api_key": "test-tts-key",
+                "base_url": "https://api.tokenrouter.com/v1",
+                "model": "tts-1",
+                "voice": "alloy",
+            },
+        },
+    }
+    return Config.from_dict(raw)
+
+
+def test_compute_speedup_cases() -> None:
+    assert compute_speedup(1000, 1000) == 1.0
+    assert compute_speedup(1050, 1000) == 1.0
+    assert compute_speedup(1400, 1000, max_speedup=1.4) == pytest.approx(1.4)
+    assert compute_speedup(3000, 1000, max_speedup=1.4) == pytest.approx(1.4)
+
+
+def test_edge_tts_retries_with_exponential_backoff(tmp_path: Path, monkeypatch) -> None:
+    config = make_config(tmp_path)
+    config.dubbing.tts_retry_attempts = 3
+    config.dubbing.tts_retry_base_ms = 1000
+    config.dubbing.tts_retry_max_ms = 8000
+    sleeps: list[float] = []
+    monkeypatch.setattr("cn2yt.dubbing.time.sleep", lambda seconds: sleeps.append(seconds))
+    monkeypatch.setattr("cn2yt.dubbing.random.uniform", lambda low, high: 0.0)
+    calls = {"count": 0}
+
+    class FakeCommunicate:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def save(self, path: str) -> None:
+            calls["count"] += 1
+            if calls["count"] < 3:
+                raise RuntimeError("close code 1006")
+            Path(path).write_bytes(b"mp3")
+
+    class FakeEdge:
+        Communicate = FakeCommunicate
+
+    monkeypatch.setitem(sys.modules, "edge_tts", FakeEdge)
+    provider = EdgeTTSProvider(config.dubbing, logging.getLogger("test"))
+    output = tmp_path / "out.mp3"
+    provider.synthesize("Xin chào", "vi-VN-HoaiMyNeural", output)
+    assert output.is_file()
+    assert calls["count"] == 3
+    assert sleeps == [1.0, 2.0]
+
+
+def test_edge_tts_failure_exposes_code_and_retries(tmp_path: Path, monkeypatch) -> None:
+    config = make_config(tmp_path)
+    config.dubbing.tts_retry_attempts = 2
+    config.dubbing.tts_retry_base_ms = 100
+    config.dubbing.tts_retry_max_ms = 1000
+    monkeypatch.setattr("cn2yt.dubbing.time.sleep", lambda seconds: None)
+    monkeypatch.setattr("cn2yt.dubbing.random.uniform", lambda low, high: 0.0)
+
+    class FakeCommunicate:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        async def save(self, path: str) -> None:
+            raise RuntimeError("close code 1006")
+
+    class FakeEdge:
+        Communicate = FakeCommunicate
+
+    monkeypatch.setitem(sys.modules, "edge_tts", FakeEdge)
+    provider = EdgeTTSProvider(config.dubbing, logging.getLogger("test"))
+    with pytest.raises(DubbingError) as excinfo:
+        provider.synthesize("Xin chào", "vi-VN-HoaiMyNeural", tmp_path / "out.mp3")
+    assert excinfo.value.error_code == "edge_close_1006"
+    assert excinfo.value.retries == 2
+
+
+def test_tts_cache_reuses_same_text_voice_rate(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    calls: list[str] = []
+
+    class FakeProvider(TTSProvider):
+        name = "edge"
+
+        def synthesize(self, text: str, voice: str, out_path: Path) -> Path:
+            calls.append(text)
+            out_path.write_bytes(b"mp3")
+            return out_path
+
+    provider = FakeProvider()
+    first = tmp_path / "first.mp3"
+    second = tmp_path / "second.mp3"
+    _, cached_first = _synthesize_with_cache(
+        provider, "edge", "Xin chào", "vi-VN-HoaiMyNeural", first, config, logging.getLogger("test")
+    )
+    _, cached_second = _synthesize_with_cache(
+        provider, "edge", "Xin chào", "vi-VN-HoaiMyNeural", second, config, logging.getLogger("test")
+    )
+    assert cached_first is False
+    assert cached_second is True
+    assert calls == ["Xin chào"]
+    assert second.read_bytes() == b"mp3"
+
+
+def test_dub_video_records_failed_phrase_in_report(tmp_path: Path, monkeypatch) -> None:
+    config = make_config(tmp_path)
+    config.dubbing.tts_voice_fallback = False
+    config.dubbing.tts_final_retry_delay_ms = 0
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"video")
+    segments = [SubtitleSegment(0, 1000, "你好", "Xin chào")]
+
+    class FailingProvider(TTSProvider):
+        def synthesize(self, text: str, voice: str, out_path: Path) -> Path:
+            raise DubbingError("TTS HTTP 404: model_not_found")
+
+    monkeypatch.setattr(
+        "cn2yt.dubbing.make_provider",
+        lambda name, cfg, logger: FailingProvider(),
+    )
+    monkeypatch.setattr(
+        "cn2yt.dubbing.probe_duration_ms",
+        lambda path, *args, **kwargs: 5000 if Path(path).name == "video.mp4" else 1000,
+    )
+    workdir = tmp_path / "dub"
+    report = dub_video(
+        video,
+        segments,
+        config,
+        output_path=tmp_path / "out.mp4",
+        workdir=workdir,
+        logger=logging.getLogger("test"),
+    )
+    assert report.status == "failed"
+    assert len(report.failed_phrases) == 1
+    failure = report.failed_phrases[0]
+    assert failure.phrase_index == 1
+    assert failure.error_code == "http_404"
+    report_path = workdir / "dubbing_report.json"
+    assert report_path.is_file()
+    payload = json.loads(report_path.read_text(encoding="utf-8"))
+    assert payload["status"] == "failed"
+    assert payload["failed_phrases"][0]["phrase_index"] == 1
+    assert payload["failed_phrases"][0]["error_code"] == "http_404"
+
+
+def test_segments_json_roundtrip(tmp_path: Path) -> None:
+    segments = [
+        SubtitleSegment(0, 1000, "你好", "Xin chào", 0.9),
+        SubtitleSegment(1000, 2000, "世界", "Thế giới"),
+    ]
+    path = write_segments_json(segments, tmp_path / "segments.json")
+    loaded = load_segments_file(path)
+    assert len(loaded) == 2
+    assert loaded[0].text_translated == "Xin chào"
+    assert loaded[1].text_src == "世界"
+
+
+def test_merge_phrase_segments_joins_nearby_cues(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    segments = [
+        SubtitleSegment(0, 1000, "第一句", "Câu một."),
+        SubtitleSegment(1100, 2000, "第二句", "Câu hai."),
+        SubtitleSegment(2500, 3000, "第三句", "Câu ba."),
+    ]
+    merged = merge_phrase_segments(segments, config.dubbing)
+    assert len(merged) == 2
+    assert merged[0].start_ms == 0 and merged[0].end_ms == 2000
+    assert merged[0].text_translated == "Câu một. Câu hai."
+    assert merged[1].text_translated == "Câu ba."
+
+
+def test_prepare_segment_audio_uses_atempo_and_pad(tmp_path: Path, monkeypatch) -> None:
+    source = tmp_path / "seg.mp3"
+    source.write_bytes(b"mp3")
+    output = tmp_path / "seg.wav"
+    captured: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        captured.append(cmd)
+        Path(cmd[-1]).write_bytes(b"wav")
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("cn2yt.dubbing.subprocess.run", fake_run)
+    prepare_segment_audio(
+        source,
+        output,
+        target_ms=1000,
+        speed=1.3,
+        padding_ms=80,
+        ffmpeg_path="ffmpeg",
+    )
+    filters = captured[0][captured[0].index("-filter:a") + 1]
+    assert "atempo=1.3000" in filters
+    assert "apad=pad_dur=" in filters
+    assert "atrim=0:" in filters
+
+
+def test_build_dub_track_uses_adelay(tmp_path: Path, monkeypatch) -> None:
+    wav1 = tmp_path / "a.wav"
+    wav1.write_bytes(b"a")
+    wav2 = tmp_path / "b.wav"
+    wav2.write_bytes(b"b")
+    output = tmp_path / "dub.wav"
+    captured: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        captured.append(cmd)
+        Path(cmd[-1]).write_bytes(b"mixed")
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("cn2yt.dubbing.subprocess.run", fake_run)
+    build_dub_track(
+        [(wav1, 1000), (wav2, 2500)],
+        output,
+        total_duration_ms=6000,
+        tts_volume=1.0,
+    )
+    graph = captured[0][captured[0].index("-filter_complex") + 1]
+    assert "adelay=1000|1000" in graph
+    assert "adelay=2500|2500" in graph
+    assert "amix=inputs=2" in graph
+    assert "apad=whole_dur=6.000" in graph
+
+
+def test_provider_fallback_edge_to_openai(tmp_path: Path, monkeypatch) -> None:
+    config = make_config(tmp_path)
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"video")
+    output = tmp_path / "video_dubbed.mp4"
+    segments = [SubtitleSegment(0, 1000, "你好", "Xin chào")]
+    calls: list[str] = []
+
+    class FailingProvider(TTSProvider):
+        name = "edge"
+
+        def synthesize(self, text, voice, out_path: Path) -> Path:
+            calls.append("edge")
+            raise DubbingError("edge failed")
+
+    class WorkingProvider(TTSProvider):
+        name = "openai_compatible"
+
+        def synthesize(self, text, voice, out_path: Path) -> Path:
+            calls.append("openai")
+            out_path.write_bytes(b"mp3")
+            return out_path
+
+    def fake_make_provider(name, cfg, logger):
+        return FailingProvider() if name == "edge" else WorkingProvider()
+
+    monkeypatch.setattr("cn2yt.dubbing.make_provider", fake_make_provider)
+    monkeypatch.setattr("cn2yt.dubbing.probe_duration_ms", lambda *a, **k: 1000)
+    def fake_prepare(*args, **kwargs):
+        output = Path(args[1])
+        output.write_bytes(b"wav")
+        return output
+
+    def fake_build(*args, **kwargs):
+        output = Path(args[1])
+        output.write_bytes(b"dub")
+        return output
+
+    def fake_mix(video, dub, mixed, *args, **kwargs):
+        output = Path(mixed)
+        output.write_bytes(b"mix")
+        return output, "duck", []
+
+    monkeypatch.setattr("cn2yt.dubbing.prepare_segment_audio", fake_prepare)
+    monkeypatch.setattr("cn2yt.dubbing.build_dub_track", fake_build)
+    monkeypatch.setattr("cn2yt.dubbing.mix_audio", fake_mix)
+
+    def fake_mux(video_path, audio_path, out_path, **kwargs):
+        Path(out_path).write_bytes(b"final")
+        return Path(out_path)
+
+    monkeypatch.setattr("cn2yt.dubbing._mux_video", fake_mux)
+    report = dub_video(
+        video,
+        segments,
+        config,
+        output_path=output,
+        workdir=tmp_path / "dub",
+        logger=logging.getLogger("test"),
+    )
+    assert calls == ["edge", "openai"]
+    assert report.provider_used == "openai_compatible"
+    assert report.status == "ok"
+    assert Path(report.output).is_file()
+
+
+def test_dub_video_cascades_late_segment_start(tmp_path: Path, monkeypatch) -> None:
+    config = make_config(tmp_path)
+    config.dubbing.phrase_merge.enabled = False
+    config.dubbing.silence_pad_ms = 80
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"video")
+    output = tmp_path / "video_dubbed.mp4"
+    segments = [
+        SubtitleSegment(0, 500, "一", "Một"),
+        SubtitleSegment(600, 1000, "二", "Hai"),
+    ]
+    placed: list[tuple[Path, int]] = []
+
+    class WorkingProvider(TTSProvider):
+        def synthesize(self, text, voice, out_path: Path) -> Path:
+            out_path.write_bytes(b"mp3")
+            return out_path
+
+    def fake_make_provider(name, cfg, logger):
+        return WorkingProvider()
+
+    def fake_probe(path, *args, **kwargs):
+        return 5000 if Path(path).name == "video.mp4" else 1000
+
+    def fake_prepare(*args, **kwargs):
+        output_path = Path(args[1])
+        output_path.write_bytes(b"wav")
+        return output_path
+
+    def fake_build(items, *args, **kwargs):
+        placed.extend(items)
+        output_path = Path(args[0])
+        output_path.write_bytes(b"dub")
+        return output_path
+
+    def fake_mix(video_path, dub, mixed, *args, **kwargs):
+        output_path = Path(mixed)
+        output_path.write_bytes(b"mix")
+        return output_path, "duck", []
+
+    def fake_mux(video_path, audio_path, out_path, **kwargs):
+        Path(out_path).write_bytes(b"final")
+        return Path(out_path)
+
+    monkeypatch.setattr("cn2yt.dubbing.make_provider", fake_make_provider)
+    monkeypatch.setattr("cn2yt.dubbing.probe_duration_ms", fake_probe)
+    monkeypatch.setattr("cn2yt.dubbing.prepare_segment_audio", fake_prepare)
+    monkeypatch.setattr("cn2yt.dubbing.build_dub_track", fake_build)
+    monkeypatch.setattr("cn2yt.dubbing.mix_audio", fake_mix)
+    monkeypatch.setattr("cn2yt.dubbing._mux_video", fake_mux)
+    report = dub_video(
+        video,
+        segments,
+        config,
+        output_path=output,
+        workdir=tmp_path / "dub",
+        logger=logging.getLogger("test"),
+    )
+    assert [start for _, start in placed] == [80, 714]
+    assert report.segments[1].cascade_shift_ms == 34
+    assert report.cascade_shift_ms == 34
+
+
+def test_duck_filter_reduces_original(tmp_path: Path, monkeypatch) -> None:
+    config = make_config(tmp_path, audio_mode="duck")
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"video")
+    dub = tmp_path / "dub.wav"
+    dub.write_bytes(b"dub")
+    output = tmp_path / "mixed.wav"
+    captured: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        captured.append(cmd)
+        Path(cmd[-1]).write_bytes(b"mixed")
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("cn2yt.dubbing._has_audio", lambda *a, **k: True)
+    monkeypatch.setattr("cn2yt.dubbing.subprocess.run", fake_run)
+    _, mode, _ = mix_audio(
+        video, dub, output, config.dubbing, workdir=tmp_path, ffmpeg_path="ffmpeg"
+    )
+    graph = captured[0][captured[0].index("-filter_complex") + 1]
+    assert mode == "duck"
+    assert "volume=0.12" in graph
+    assert "highpass=f=150" in graph
+
+
+def test_demucs_missing_falls_back_to_duck(tmp_path: Path, monkeypatch) -> None:
+    config = make_config(tmp_path, audio_mode="demucs")
+    video = tmp_path / "video.mp4"
+    video.write_bytes(b"video")
+    dub = tmp_path / "dub.wav"
+    dub.write_bytes(b"dub")
+    output = tmp_path / "mixed.wav"
+    captured: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        captured.append(cmd)
+        Path(cmd[-1]).write_bytes(b"mixed")
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("cn2yt.dubbing._has_audio", lambda *a, **k: True)
+    monkeypatch.setattr("cn2yt.dubbing.shutil.which", lambda name: None)
+    monkeypatch.setattr("cn2yt.dubbing.importlib.util.find_spec", lambda name: None)
+    monkeypatch.setattr("cn2yt.dubbing.subprocess.run", fake_run)
+    _, mode, warnings = mix_audio(
+        video, dub, output, config.dubbing, workdir=tmp_path, ffmpeg_path="ffmpeg"
+    )
+    assert mode == "duck"
+    assert any("demucs" in warning for warning in warnings)
+
+
+def test_openai_tts_error_redacts_key(tmp_path: Path, monkeypatch) -> None:
+    config = make_config(tmp_path, provider="openai_compatible")
+    key = config.dubbing.openai_compatible.effective_api_key
+    assert key
+
+    class FakeResponse:
+        status_code = 500
+        text = f"upstream error for Bearer {key}"
+        content = b""
+
+    monkeypatch.setattr("cn2yt.dubbing.requests.post", lambda *a, **k: FakeResponse())
+    provider = OpenAICompatibleTTSProvider(
+        config.dubbing.openai_compatible, logging.getLogger("test")
+    )
+    with pytest.raises(DubbingError) as excinfo:
+        provider.synthesize("Xin chào", "alloy", tmp_path / "out.mp3")
+    assert key not in str(excinfo.value)
+    assert "<redacted>" in str(excinfo.value)

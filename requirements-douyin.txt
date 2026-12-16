@@ -1,0 +1,8 @@
+# Optional Douyin download stacks.
+# DouyinSolver (PyPI) provides DouyinDownloader + douyin-dl CLI.
+DouyinSolver>=1.0.0
+# avd (agent-video-downloader) is the fallback strategy.
+agent-video-downloader>=1.2.3
+python-magic-bin>=0.4.14; sys_platform == "win32"
+# Legacy PyPI "douyin-downloader" is NOT the same as DouyinSolver and has no single-URL API.
+# douyin-downloader>=1.0.4

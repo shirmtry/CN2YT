@@ -1,0 +1,1276 @@
+from __future__ import annotations
+
+import json
+import logging
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import uuid
+import webbrowser
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+
+from .config import Config
+from .dashboard_ui import render_page
+from .dubbing import probe_duration_ms
+from .library_index import load_index
+from .link_parser import parse_video_ids
+from .localizer import Localizer
+from .models import Candidate
+from .orchestrator import Pipeline
+from .state import StateDB, iso
+from .subtitles import (
+    SubtitleError,
+    build_ass_file,
+    build_srt_file,
+    detect_content_rect,
+    extract_hardsub_segments,
+    load_segments_file,
+    mask_original_subtitle_and_burn,
+    resolve_subtitle_margin_v,
+    translate_segments_with_memory,
+    verify_burned_subtitles,
+    write_segments_json,
+)
+from .utils import detect_platform, safe_name
+
+JOBS: dict[str, dict[str, Any]] = {}
+_ACTIVE_LOCK = threading.Lock()
+_ACTIVE_VIDEO_KEYS: set[str] = set()
+MAX_PASTE_CHARS = 200_000
+_VALID_STATUS_FILTERS = {
+    "all", "*", "ready", "partial", "blocked", "failed", "processing", "other",
+}
+_VALID_SORTS = {
+    "stt", "time", "created", "created_at", "updated", "updated_at",
+    "title", "name", "duration", "length", "id", "video_id",
+}
+
+
+def _video_key(item: dict[str, Any]) -> str:
+    platform = str(item.get("platform") or "douyin").lower()
+    if platform in ("", "unknown"):
+        platform = detect_platform(str(item.get("url") or "")) or "douyin"
+    return f"{platform}:{item.get('video_id', '')}"
+
+PLACEHOLDER_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360">'
+    '<defs><linearGradient id="g" x1="0" x2="1" y1="0" y2="1">'
+    '<stop offset="0" stop-color="#312e81"/><stop offset="1" stop-color="#7c3aed"/>'
+    "</linearGradient></defs>"
+    '<rect width="640" height="360" fill="url(#g)"/>'
+    '<text x="320" y="188" text-anchor="middle" fill="rgba(255,255,255,.82)" '
+    'font-family="Segoe UI,Arial" font-size="34" font-weight="700">cn2yt</text>'
+    "</svg>"
+)
+
+
+def _load_json(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return payload if isinstance(payload, dict) else {}
+
+
+def _find_video_dir(config: Config, video_id: str) -> Path | None:
+    root = config.cleanup.keep_final_in
+    if not root.is_dir():
+        return None
+    safe_id = safe_name(video_id, 60)
+    for directory in root.glob("*/*"):
+        if not directory.is_dir():
+            continue
+        name = directory.name
+        if name == safe_id or name.endswith(f"__{safe_id}"):
+            return directory
+        info = directory / "source_info.json"
+        if info.is_file():
+            payload = _load_json(info)
+            if str(payload.get("video_id") or "") == video_id:
+                return directory
+    return None
+
+
+def ensure_thumbnail(
+    directory: Path | None,
+    video_file: Path | None = None,
+    ffmpeg_path: str = "ffmpeg",
+) -> Path | None:
+    if directory is None or not directory.is_dir():
+        return None
+    for name in ("thumbnail.jpg", "thumbnail.png", "cover.jpg", "thumbnail.webp"):
+        path = directory / name
+        if path.is_file() and path.stat().st_size > 0:
+            return path
+    video = video_file or (directory / "edited.mp4")
+    if not video.is_file():
+        return None
+    output = directory / "thumbnail.jpg"
+    for seek in ("1", "0"):
+        try:
+            subprocess.run(
+                [
+                    ffmpeg_path,
+                    "-y",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    seek,
+                    "-i",
+                    str(video),
+                    "-frames:v",
+                    "1",
+                    "-q:v",
+                    "3",
+                    str(output),
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=20,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        try:
+            if output.is_file() and output.stat().st_size > 0:
+                return output
+        except OSError:
+            pass
+        try:
+            output.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return None
+
+
+def _status_group(status: str) -> str:
+    value = (status or "").strip().lower()
+    if value in ("ready", "uploaded") or value.startswith("ready"):
+        return "ready"
+    if "partial" in value:
+        return "partial"
+    if value.startswith("blocked"):
+        return "blocked"
+    if "failed" in value or value in ("error", "failed_dubbing"):
+        return "failed"
+    if value in (
+        "processing",
+        "queued",
+        "discovered",
+        "downloaded",
+        "edited",
+        "pending",
+        "new",
+    ) or "processing" in value:
+        return "processing"
+    return "other"
+
+
+def collect_videos(config: Config) -> list[dict[str, Any]]:
+    index = load_index(config.cleanup.keep_final_in)
+    reverse = {value: key for key, value in index.items()}
+    state_rows: dict[str, dict[str, Any]] = {}
+    try:
+        with StateDB(config.state.db_path) as state:
+            state_rows = {row["video_key"]: row for row in state.all_videos()}
+    except Exception:
+        state_rows = {}
+    videos: list[dict[str, Any]] = []
+    root = config.cleanup.keep_final_in
+    for video_file in root.glob("*/*/edited.mp4"):
+        directory = video_file.parent
+        name = directory.name
+        video_id = name.split("__", 1)[1] if "__" in name else name
+        source = directory.parent.name
+        metadata = _load_json(directory / "youtube_metadata.json")
+        source_info = _load_json(directory / "source_info.json")
+        if source_info.get("video_id"):
+            video_id = str(source_info["video_id"])
+        row = state_rows.get(f"{source}:{video_id}") or state_rows.get(f"douyin:{video_id}")
+        status = str(row["status"]) if row else "ready"
+        stt = name.split("__", 1)[0] if "__" in name else reverse.get(video_id, "")
+        dubbing = metadata.get("dubbing") if isinstance(metadata.get("dubbing"), dict) else {}
+        report = _load_json(directory / "dubbing_report.json")
+        merged_dubbing: dict[str, Any] = dict(report)
+        merged_dubbing.update(dubbing or {})
+        translation = (
+            metadata.get("translation") if isinstance(metadata.get("translation"), dict) else {}
+        )
+        display_status = status
+        reason = str((row or {}).get("error") or "")
+        dubbing_status = str(merged_dubbing.get("status") or "")
+        if status in ("ready", "uploaded") and dubbing_status == "partial":
+            display_status = "partial"
+            parts = []
+            for failure in merged_dubbing.get("failed_phrases") or []:
+                if isinstance(failure, dict):
+                    parts.append(
+                        f"phrase {failure.get('phrase_index')} "
+                        f"{failure.get('error_code')} retries={failure.get('retries')}"
+                    )
+            if not parts:
+                parts = [
+                    str(item)[:120] for item in (merged_dubbing.get("warnings") or [])[:2]
+                ]
+            reason = "Dubbing partial: " + (
+                "; ".join(parts) if parts else "xem dubbing_report.json"
+            )
+        elif status in ("ready", "uploaded") and dubbing_status in ("failed", "no_segments"):
+            display_status = "failed_dubbing"
+            reason = f"Dubbing {dubbing_status}: " + "; ".join(
+                str(item)[:120] for item in (merged_dubbing.get("warnings") or [])[:2]
+            )
+        if not reason:
+            mask_fix = metadata.get("mask_fix") or {}
+            if isinstance(mask_fix, dict) and mask_fix.get("fixed"):
+                reason = str(mask_fix.get("note") or "Da fix mask theo OCR bbox")
+        segments: list[Any] = []
+        segments_path = directory / "segments.json"
+        if segments_path.is_file():
+            try:
+                payload = json.loads(segments_path.read_text(encoding="utf-8"))
+                if isinstance(payload, list):
+                    segments = payload
+            except (OSError, ValueError):
+                segments = []
+        phrases_count = (
+            merged_dubbing.get("phrases_count")
+            if merged_dubbing.get("phrases_count") is not None
+            else merged_dubbing.get("segments_count")
+        )
+        if phrases_count is None and segments:
+            phrases_count = len(segments)
+        trimmed_count = merged_dubbing.get("trimmed_count")
+        if trimmed_count is None:
+            trimmed_count = sum(
+                1
+                for item in merged_dubbing.get("segments") or []
+                if isinstance(item, dict) and item.get("trimmed")
+            )
+        sub_info = metadata.get("subtitles") if isinstance(metadata.get("subtitles"), dict) else {}
+        state_meta = (row or {}).get("meta") if isinstance((row or {}).get("meta"), dict) else {}
+        state_sub = (
+            state_meta.get("subtitles") if isinstance(state_meta.get("subtitles"), dict) else {}
+        )
+        ensure_thumbnail(directory, video_file, config.editor.ffmpeg_path)
+        has_thumbnail = any(
+            (directory / candidate).is_file()
+            for candidate in ("thumbnail.jpg", "thumbnail.png", "cover.jpg", "thumbnail.webp")
+        )
+        videos.append(
+            {
+                "stt": stt,
+                "video_id": video_id,
+                "source": source,
+                "platform": source,
+                "url": source_info.get("url") or (row or {}).get("source_url") or "",
+                "title": metadata.get("title") or (row or {}).get("title") or video_id,
+                "duration": round(
+                    probe_duration_ms(video_file, config.editor.ffprobe_path) / 1000, 2
+                ),
+                "status": display_status,
+                "status_group": _status_group(display_status),
+                "reason": reason,
+                "translation_provider": translation.get("provider_used")
+                or metadata.get("translation_provider"),
+                "source_gender": merged_dubbing.get("source_gender", ""),
+                "voice_used": merged_dubbing.get("voice_used")
+                or merged_dubbing.get("voice", ""),
+                "phrases_count": phrases_count if phrases_count is not None else 0,
+                "segments_count": len(segments),
+                "trimmed_count": trimmed_count or 0,
+                "target_language": sub_info.get("target_language")
+                or state_sub.get("target_language", ""),
+                "mask_mode": sub_info.get("mask_mode") or state_sub.get("mask_mode") or "",
+                "ocr_mode": sub_info.get("ocr_mode") or state_sub.get("ocr_mode") or "",
+                "files": sorted(path.name for path in directory.iterdir() if path.is_file()),
+                "thumbnail_url": f"/media/{video_id}/thumbnail.jpg",
+                "has_thumbnail": has_thumbnail,
+                "has_video": True,
+                "created_at": (row or {}).get("updated_at", ""),
+                "updated_at": (row or {}).get("updated_at", ""),
+            }
+        )
+
+    known_ids = {item["video_id"] for item in videos}
+    for key, row in state_rows.items():
+        source, _, video_id = key.partition(":")
+        if not video_id or video_id in known_ids:
+            continue
+        status = str(row.get("status") or "")
+        if status in ("ready", "uploaded", "skipped"):
+            continue
+        meta = row.get("meta") or {}
+        localization = meta.get("localization") or {}
+        dubbing = meta.get("dubbing") or {}
+        videos.append(
+            {
+                "stt": reverse.get(video_id, ""),
+                "video_id": video_id,
+                "source": source,
+                "platform": source,
+                "url": row.get("source_url") or "",
+                "title": row.get("title") or video_id,
+                "duration": round(float(row.get("duration") or 0), 2),
+                "status": status or "failed",
+                "status_group": _status_group(status or "failed"),
+                "reason": str(row.get("error") or ""),
+                "translation_provider": localization.get("translation_provider") or "",
+                "source_gender": dubbing.get("source_gender", ""),
+                "voice_used": dubbing.get("voice_used") or dubbing.get("voice", ""),
+                "phrases_count": 0,
+                "segments_count": 0,
+                "trimmed_count": 0,
+                "target_language": "",
+                "mask_mode": "",
+                "ocr_mode": "",
+                "files": [],
+                "thumbnail_url": f"/media/{video_id}/thumbnail.jpg",
+                "has_thumbnail": False,
+                "has_video": False,
+                "created_at": row.get("updated_at", ""),
+                "updated_at": row.get("updated_at", ""),
+            }
+        )
+
+    def sort_key(item: dict[str, Any]) -> tuple[int, int, str]:
+        stt = str(item.get("stt") or "")
+        if stt.isdigit():
+            return (0, int(stt), str(item.get("video_id") or ""))
+        return (1, 0, str(item.get("video_id") or ""))
+
+    videos.sort(key=sort_key)
+    return videos
+
+
+def filter_videos(
+    videos: list[dict[str, Any]],
+    *,
+    status: str = "all",
+    q: str = "",
+    sort: str = "stt",
+) -> list[dict[str, Any]]:
+    filtered = list(videos)
+    status_value = (status or "all").strip().lower()
+    if status_value and status_value not in ("all", "*"):
+        filtered = [
+            item
+            for item in filtered
+            if _status_group(str(item.get("status") or "")) == status_value
+            or str(item.get("status") or "").lower() == status_value
+        ]
+    query = (q or "").strip().casefold()
+    if query:
+        def matches(item: dict[str, Any]) -> bool:
+            haystack = " ".join(
+                str(item.get(key) or "")
+                for key in (
+                    "title",
+                    "video_id",
+                    "stt",
+                    "source",
+                    "platform",
+                    "reason",
+                    "voice_used",
+                    "translation_provider",
+                    "source_gender",
+                    "mask_mode",
+                    "ocr_mode",
+                    "status",
+                    "url",
+                )
+            ).casefold()
+            return query in haystack
+
+        filtered = [item for item in filtered if matches(item)]
+    sort_value = (sort or "stt").strip().lower()
+    if sort_value in ("time", "created", "created_at", "updated", "updated_at"):
+        filtered.sort(
+            key=lambda item: (
+                str(item.get("updated_at") or item.get("created_at") or ""),
+                str(item.get("video_id") or ""),
+            ),
+            reverse=True,
+        )
+    elif sort_value in ("title", "name"):
+        filtered.sort(key=lambda item: str(item.get("title") or "").casefold())
+    elif sort_value in ("duration", "length"):
+        filtered.sort(
+            key=lambda item: float(item.get("duration") or 0.0), reverse=True
+        )
+    elif sort_value in ("id", "video_id"):
+        filtered.sort(key=lambda item: str(item.get("video_id") or ""))
+    else:
+        def stt_key(item: dict[str, Any]) -> tuple[int, int, str]:
+            stt = str(item.get("stt") or "")
+            if stt.isdigit():
+                return (0, int(stt), str(item.get("video_id") or ""))
+            return (1, 0, str(item.get("video_id") or ""))
+
+        filtered.sort(key=stt_key)
+    return filtered
+
+
+def video_stats(videos: list[dict[str, Any]]) -> dict[str, Any]:
+    counts: dict[str, Any] = {
+        "total": len(videos),
+        "ready": 0,
+        "partial": 0,
+        "blocked": 0,
+        "failed": 0,
+        "processing": 0,
+        "other": 0,
+        "by_status": {},
+    }
+    for item in videos:
+        group = _status_group(str(item.get("status") or ""))
+        counts[group] = int(counts.get(group, 0)) + 1
+        raw = str(item.get("status") or "unknown")
+        counts["by_status"][raw] = int(counts["by_status"].get(raw, 0)) + 1
+    return counts
+
+
+def _existing_video_info(config: Config) -> tuple[set[str], dict[str, str], int]:
+    ids: set[str] = set()
+    stt_by_id: dict[str, str] = {}
+    max_stt = 0
+    index = load_index(config.cleanup.keep_final_in)
+    for stt, video_id in index.items():
+        value = str(video_id or "")
+        if not value:
+            continue
+        ids.add(value)
+        stt_by_id[value] = str(stt)
+        if str(stt).isdigit():
+            max_stt = max(max_stt, int(stt))
+    root = config.cleanup.keep_final_in
+    if root.is_dir():
+        for directory in root.glob("*/*"):
+            if not directory.is_dir():
+                continue
+            name = directory.name
+            if "__" in name:
+                stt, video_id = name.split("__", 1)
+                ids.add(video_id)
+                if stt.isdigit():
+                    stt_by_id.setdefault(video_id, stt)
+                    max_stt = max(max_stt, int(stt))
+            else:
+                ids.add(name)
+    try:
+        with StateDB(config.state.db_path) as state:
+            for row in state.all_videos():
+                video_id = str(row.get("video_id") or "")
+                if video_id:
+                    ids.add(video_id)
+    except Exception:
+        pass
+    return ids, stt_by_id, max_stt
+
+
+def _entries_from_payload(
+    payload: Any, default_platform: str = "douyin"
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    if isinstance(payload, list):
+        payload = {"video_ids": payload}
+    if not isinstance(payload, dict):
+        payload = {"text": str(payload or "")}
+    platform = str(payload.get("platform") or default_platform or "douyin").lower()
+    raw_entries = payload.get("entries")
+    if isinstance(raw_entries, list) and raw_entries and not payload.get("text"):
+        entries: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        duplicates = 0
+        for item in raw_entries:
+            if not isinstance(item, dict):
+                continue
+            video_id = str(item.get("video_id") or "").strip()
+            url = str(item.get("normalized_url") or item.get("url") or "").strip()
+            entry_platform = str(item.get("platform") or platform).lower()
+            if not url and video_id:
+                url = (
+                    f"https://www.douyin.com/video/{video_id}"
+                    if entry_platform == "douyin"
+                    else video_id
+                )
+            if not video_id or not url:
+                continue
+            key = (entry_platform, video_id)
+            if key in seen:
+                duplicates += 1
+                continue
+            seen.add(key)
+            entry = dict(item)
+            entry["video_id"] = video_id
+            entry["normalized_url"] = url
+            entry["platform"] = entry_platform
+            entries.append(entry)
+        return entries, [], duplicates
+    text = payload.get("text")
+    if not text:
+        for key in ("raw", "input", "urls", "video_ids", "ids"):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                text = value
+                break
+            if isinstance(value, list) and value:
+                lines = []
+                for item in value:
+                    if isinstance(item, dict):
+                        lines.append(
+                            str(
+                                item.get("normalized_url")
+                                or item.get("url")
+                                or item.get("video_id")
+                                or ""
+                            )
+                        )
+                    else:
+                        lines.append(str(item))
+                text = "\n".join(lines)
+                break
+    parsed = parse_video_ids(str(text or ""), default_platform=platform)
+    return parsed.entries, parsed.invalid, parsed.duplicates
+
+
+def _run_enqueue_job(
+    config: Config,
+    logger: logging.Logger,
+    run_id: str,
+    items: list[dict[str, Any]],
+    claimed_keys: list[str] | None = None,
+) -> None:
+    job = JOBS[run_id]
+    job["status"] = "running"
+    job["started_at"] = iso()
+    pipeline: Pipeline | None = None
+    try:
+        pipeline = Pipeline(config, logger, dry_run=None)
+        for index, item in enumerate(job["items"]):
+            item["status"] = "processing"
+            job["current"] = item["video_id"]
+            try:
+                platform = str(item.get("platform") or "douyin").lower()
+                if platform == "unknown" or not platform:
+                    platform = detect_platform(str(item.get("url") or "")) or "douyin"
+                stats = pipeline.run_url(
+                    str(item["url"]),
+                    platform,
+                    title_override=str(item.get("title_hint") or ""),
+                )
+                row = None
+                try:
+                    row = pipeline.state.get(f"{platform}:{item['video_id']}")
+                except Exception:
+                    row = None
+                status = str((row or {}).get("status") or "")
+                if not status:
+                    if getattr(stats, "uploaded", 0):
+                        status = "uploaded"
+                    elif getattr(stats, "ready", 0):
+                        status = "ready"
+                    else:
+                        status = "done"
+                item["status"] = status
+                item["error"] = str((row or {}).get("error") or "")[:300]
+                item["result"] = stats.as_dict() if hasattr(stats, "as_dict") else {}
+            except Exception as exc:
+                item["status"] = "failed"
+                item["error"] = str(exc)[:300]
+            job["completed"] = index + 1
+        job["status"] = "done"
+    except Exception as exc:
+        job["status"] = "failed"
+        job["detail"] = str(exc)[:500]
+    finally:
+        job["current"] = ""
+        job["finished_at"] = iso()
+        if pipeline is not None:
+            try:
+                pipeline.close()
+            except Exception:
+                pass
+        if claimed_keys:
+            with _ACTIVE_LOCK:
+                for key in claimed_keys:
+                    _ACTIVE_VIDEO_KEYS.discard(key)
+
+
+def _find_rerun_source(
+    config: Config, directory: Path, source: str, video_id: str
+) -> Path | None:
+    candidates = [
+        directory / "edited_zh.mp4",
+        directory / "edited_pre_sub.mp4",
+        directory / "source.mp4",
+        directory / "raw.mp4",
+    ]
+    workdirs = [
+        config.app.workdir / safe_name(source, 20) / safe_name(video_id, 60),
+        config.app.workdir / source / video_id,
+    ]
+    for workdir in workdirs:
+        if workdir.is_dir():
+            for path in sorted(workdir.glob("*.mp4")):
+                if path.name.startswith("edited"):
+                    continue
+                candidates.append(path)
+    for path in candidates:
+        if path.is_file() and path.stat().st_size > 0:
+            return path
+    return None
+
+
+def _mux_audio(
+    video_path: Path, audio_source: Path, output_path: Path, ffmpeg_path: str
+) -> bool:
+    try:
+        result = subprocess.run(
+            [
+                ffmpeg_path,
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(video_path),
+                "-i",
+                str(audio_source),
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0?",
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                str(output_path),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=600,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and output_path.is_file()
+
+
+def rerun_mask_for_video(
+    config: Config,
+    logger: logging.Logger,
+    video_id: str,
+    *,
+    reextract: bool = False,
+) -> dict[str, Any]:
+    directory = _find_video_dir(config, video_id)
+    if directory is None:
+        raise LookupError("Khong tim thay video trong thu muc final.")
+    source = directory.parent.name
+    source_info = _load_json(directory / "source_info.json")
+    if source_info.get("platform"):
+        source = str(source_info["platform"])
+    source_video = _find_rerun_source(config, directory, source, video_id)
+    if source_video is None:
+        raise ValueError(
+            "Khong con video goc sach (edited_zh.mp4/video raw) de rerun mask; "
+            "can re-run tu dau (tai lai video)."
+        )
+    cfg = config.subtitles
+    log = logger.getChild("rerun_mask")
+    segments_path = directory / "segments.json"
+    segments = []
+    old_segments = []
+    if segments_path.is_file():
+        try:
+            old_segments = load_segments_file(segments_path)
+        except Exception:
+            old_segments = []
+    if not reextract and segments_path.is_file():
+        segments = list(old_segments)
+    if reextract or not segments:
+        segments = extract_hardsub_segments(
+            source_video,
+            config=cfg,
+            logger=log,
+            debug_path=directory / "ocr_debug.json",
+        )
+        if not segments:
+            raise ValueError("OCR khong tim thay phu de trong video goc.")
+        localizer = Localizer(config, logger)
+        translation = translate_segments_with_memory(
+            segments,
+            localizer,
+            cfg.target_language,
+            memory_segments=old_segments,
+            logger=log,
+        )
+        if translation.status != "ok" and not any(
+            segment.text_translated and segment.text_translated != segment.text_src
+            for segment in segments
+        ):
+            raise ValueError("Dich phu de that bai; khong the rerun mask.")
+        build_srt_file(segments, directory / "subs.zh.srt", use_translation=False)
+        build_srt_file(segments, directory / f"subs.{cfg.target_language}.srt")
+        write_segments_json(segments, segments_path)
+    elif not any(
+        (segment.text_translated or "").strip() for segment in segments
+    ):
+        localizer = Localizer(config, logger)
+        translation = translate_segments_with_memory(
+            segments,
+            localizer,
+            cfg.target_language,
+            memory_segments=old_segments,
+            logger=log,
+        )
+        if translation.status != "ok" and not any(
+            segment.text_translated and segment.text_translated != segment.text_src
+            for segment in segments
+        ):
+            raise ValueError("Khong co ban dich phu de de burn.")
+
+    import cv2
+
+    capture = cv2.VideoCapture(str(source_video))
+    if not capture.isOpened():
+        raise ValueError("Khong mo duoc video goc de rerun mask.")
+    width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    capture.release()
+    try:
+        content_rect: tuple[int, int, int, int] | None = detect_content_rect(source_video)
+    except SubtitleError:
+        content_rect = None
+    margin_v, placement = resolve_subtitle_margin_v(
+        cfg, width, height, content_rect, has_mask=True
+    )
+    ass_path = build_ass_file(
+        segments,
+        directory / f"subs.{cfg.target_language}.ass",
+        cfg,
+        play_res=(width, height),
+        margin_v=margin_v,
+    )
+    edited_path = directory / "edited.mp4"
+    backup_path = directory / "edited_old_mask.mp4"
+    if edited_path.is_file() and not backup_path.is_file():
+        shutil.copy2(edited_path, backup_path)
+    burned_tmp = directory / "edited_rerun_burn.mp4"
+    final_tmp = directory / "edited_rerun_final.mp4"
+    result_info: dict[str, Any] = {}
+    try:
+        mask_original_subtitle_and_burn(
+            source_video,
+            burned_tmp,
+            ass_path,
+            cfg,
+            ffmpeg_path=config.editor.ffmpeg_path,
+            crf=config.editor.crf,
+            preset=config.editor.preset,
+            segments=segments,
+            content_rect=content_rect,
+            logger=log,
+        )
+        final_video = burned_tmp
+        if backup_path.is_file() and not reextract:
+            if _mux_audio(burned_tmp, backup_path, final_tmp, config.editor.ffmpeg_path):
+                final_video = final_tmp
+        verification: dict[str, Any] = {}
+        if cfg.verify_after_burn:
+            try:
+                verification = verify_burned_subtitles(
+                    final_video, segments, cfg, content_rect=content_rect, logger=log
+                )
+            except Exception as exc:
+                verification = {"ok": True, "skipped": True, "reason": str(exc)[:200]}
+        os.replace(final_video, edited_path)
+        metadata = _load_json(directory / "youtube_metadata.json")
+        info = metadata.get("subtitles") if isinstance(metadata.get("subtitles"), dict) else {}
+        info.update(
+            {
+                "mode": "hardsub_ocr",
+                "source_language": "zh",
+                "target_language": cfg.target_language,
+                "segments_count": len(segments),
+                "mask_mode": cfg.mask_mode if cfg.mask_original else "none",
+                "ocr_mode": cfg.ocr_mode,
+                "mask_feather_px": cfg.mask_feather_px,
+                "mask_blur_sigma": cfg.mask_blur_sigma,
+                "content_rect": list(content_rect) if content_rect else None,
+                "subtitle_placement": placement,
+                "subtitle_margin_v": margin_v,
+                "source": "ocr",
+                "source_srt": "subs.zh.srt",
+                "srt": f"subs.{cfg.target_language}.srt",
+                "ass": ass_path.name,
+                "segments_json": "segments.json",
+                "ocr_debug": "ocr_debug.json" if reextract else info.get("ocr_debug", "ocr_debug.json"),
+                "burned_path": edited_path.name,
+                "post_burn_check": verification,
+                "segments_with_bbox": sum(1 for seg in segments if seg.bbox),
+            }
+        )
+        metadata["subtitles"] = info
+        metadata["mask_fix"] = {
+            "fixed": True,
+            "fixed_at": iso(),
+            "note": f"Rerun mask mode={cfg.mask_mode}",
+            "backup": backup_path.name,
+            "content_rect": list(content_rect) if content_rect else None,
+            "subtitle_placement": placement,
+            "subtitle_margin_v": margin_v,
+            "post_burn_check_ok": bool(verification.get("ok", True)),
+            "source_video": source_video.name,
+        }
+        (directory / "youtube_metadata.json").write_text(
+            json.dumps(metadata, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        try:
+            with StateDB(config.state.db_path) as state:
+                row = state.get(f"{source}:{video_id}") or state.get(
+                    f"douyin:{video_id}"
+                )
+                if row is not None:
+                    state_meta = dict(row.get("meta") or {})
+                    state_meta["subtitles"] = info
+                    state.update(row["video_key"], meta=state_meta)
+        except Exception as exc:
+            log.warning("Khong cap nhat duoc metadata DB cho %s: %s", video_id, exc)
+        for candidate in ("thumbnail.jpg",):
+            try:
+                (directory / candidate).unlink(missing_ok=True)
+            except OSError:
+                pass
+        ensure_thumbnail(directory, edited_path, config.editor.ffmpeg_path)
+        result_info = {
+            "ok": True,
+            "video_id": video_id,
+            "mask_mode": cfg.mask_mode if cfg.mask_original else "none",
+            "ocr_mode": cfg.ocr_mode,
+            "segments_count": len(segments),
+            "backup": backup_path.name if backup_path.is_file() else "",
+            "source_video": source_video.name,
+            "post_burn_check": verification,
+        }
+    finally:
+        for leftover in (burned_tmp, final_tmp):
+            try:
+                leftover.unlink(missing_ok=True)
+            except OSError:
+                pass
+    return result_info
+
+
+def create_app(config: Config, logger: logging.Logger) -> FastAPI:
+    app = FastAPI(title="cn2yt dashboard")
+
+    @app.get("/", response_class=HTMLResponse)
+    def index() -> HTMLResponse:
+        return HTMLResponse(render_page(config.dashboard.refresh_seconds))
+
+    @app.get("/api/videos")
+    def videos(status: str = "all", q: str = "", sort: str = "stt") -> JSONResponse:
+        status_value = (status or "all").strip().lower()
+        if status_value not in _VALID_STATUS_FILTERS:
+            raise HTTPException(400, "Bo loc trang thai khong hop le.")
+        sort_value = (sort or "stt").strip().lower()
+        if sort_value not in _VALID_SORTS:
+            raise HTTPException(400, "Kieu sap xep khong hop le.")
+        if len(q or "") > 200:
+            raise HTTPException(400, "Tu khoa tim kiem qua dai.")
+        all_videos = collect_videos(config)
+        return JSONResponse(
+            filter_videos(all_videos, status=status_value, q=q, sort=sort_value)
+        )
+
+    @app.get("/api/stats")
+    def stats() -> JSONResponse:
+        return JSONResponse(video_stats(collect_videos(config)))
+
+    @app.get("/api/videos/{video_id}")
+    def video_detail(video_id: str) -> JSONResponse:
+        for item in collect_videos(config):
+            if item["video_id"] == video_id:
+                return JSONResponse(item)
+        raise HTTPException(404, "video not found")
+
+    @app.get("/media/{video_id}/edited.mp4")
+    def media(video_id: str) -> FileResponse:
+        directory = _find_video_dir(config, video_id)
+        if directory is None or not (directory / "edited.mp4").is_file():
+            raise HTTPException(404, "video not found")
+        return FileResponse(directory / "edited.mp4", media_type="video/mp4")
+
+    @app.get("/media/{video_id}/thumbnail.jpg")
+    def thumbnail(video_id: str) -> Response:
+        directory = _find_video_dir(config, video_id)
+        if directory is None:
+            raise HTTPException(404, "video not found")
+        path = ensure_thumbnail(directory, directory / "edited.mp4", config.editor.ffmpeg_path)
+        if path is not None and path.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
+            return FileResponse(path)
+        return Response(content=PLACEHOLDER_SVG, media_type="image/svg+xml")
+
+    @app.post("/api/parse-input")
+    async def parse_input(request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+        except Exception:
+            raw = await request.body()
+            payload = {"text": raw.decode("utf-8", errors="replace")}
+        if not isinstance(payload, dict):
+            payload = {"text": str(payload or "")}
+        text = payload.get("text")
+        if text is None:
+            text = payload.get("raw") or payload.get("input") or ""
+        text_value = str(text or "")
+        if len(text_value) > MAX_PASTE_CHARS:
+            raise HTTPException(400, "Noi dung paste qua dai.")
+        parsed = parse_video_ids(
+            text_value,
+            default_platform=str(payload.get("platform") or "douyin").lower(),
+        )
+        ids, stt_by_id, max_stt = _existing_video_info(config)
+        next_stt = max_stt + 1
+        entries: list[dict[str, Any]] = []
+        for entry in parsed.entries:
+            item = dict(entry)
+            video_id = str(item.get("video_id") or "")
+            existing = video_id in ids
+            item["already_exists"] = existing
+            if existing:
+                item["stt_preview"] = stt_by_id.get(video_id, "")
+            else:
+                item["stt_preview"] = str(next_stt)
+                stt_by_id[video_id] = str(next_stt)
+                ids.add(video_id)
+                next_stt += 1
+            entries.append(item)
+        warnings = list(parsed.warnings)
+        existing_count = sum(1 for item in entries if item.get("already_exists"))
+        if existing_count:
+            warnings.append(f"{existing_count} video da ton tai trong he thong.")
+        return JSONResponse(
+            {
+                "entries": entries,
+                "invalid": parsed.invalid,
+                "duplicates": parsed.duplicates,
+                "warnings": warnings,
+                "total": len(entries),
+            }
+        )
+
+    @app.post("/api/enqueue")
+    async def enqueue(request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+        except Exception:
+            raw = await request.body()
+            payload = {"text": raw.decode("utf-8", errors="replace")}
+        if not isinstance(payload, dict):
+            payload = {"text": str(payload or "")}
+        run_now = bool(payload.get("run", True))
+        entries, invalid, duplicates = _entries_from_payload(payload)
+        if not entries:
+            raise HTTPException(
+                400,
+                "Khong co video hop le de them vao hang doi."
+                + (f" ({len(invalid)} dong khong nhan dien duoc)" if invalid else ""),
+            )
+        run_id = uuid.uuid4().hex[:12]
+        job_items: list[dict[str, Any]] = []
+        seen: set[tuple[str, str]] = set()
+        for entry in entries:
+            platform = str(entry.get("platform") or "douyin").lower()
+            url = str(entry.get("normalized_url") or entry.get("url") or "")
+            video_id = str(entry.get("video_id") or "")
+            if not video_id or not url:
+                continue
+            key = (platform, video_id)
+            if key in seen:
+                duplicates += 1
+                continue
+            seen.add(key)
+            job_items.append(
+                {
+                    "video_id": video_id,
+                    "url": url,
+                    "platform": platform,
+                    "source": entry.get("source", ""),
+                    "title_hint": entry.get("title_hint", ""),
+                    "status": "queued",
+                    "error": "",
+                }
+            )
+        if not job_items:
+            raise HTTPException(400, "Khong co video hop le de them vao hang doi.")
+        if not run_now:
+            added = 0
+            new_items: list[dict[str, Any]] = []
+            try:
+                with StateDB(config.state.db_path) as state:
+                    for item in job_items:
+                        candidate = Candidate(
+                            platform=item["platform"],
+                            video_id=item["video_id"],
+                            url=item["url"],
+                            title=item.get("title_hint") or "",
+                        )
+                        if state.get(candidate.key) is not None:
+                            duplicates += 1
+                            item["status"] = "duplicate"
+                            item["error"] = "Video da co trong hang doi/he thong."
+                            continue
+                        if state.add_candidate(candidate):
+                            added += 1
+                            new_items.append(item)
+            except Exception as exc:
+                raise HTTPException(500, "Khong ghi duoc hang doi.") from exc
+            if added == 0:
+                raise HTTPException(
+                    409, "Tat ca video da co trong hang doi/he thong."
+                )
+            job_items = new_items
+            JOBS[run_id] = {
+                "run_id": run_id,
+                "status": "added",
+                "total": len(job_items),
+                "completed": 0,
+                "current": "",
+                "items": job_items,
+                "duplicates": duplicates,
+                "invalid": invalid,
+                "created_at": iso(),
+                "detail": "",
+                "added": added,
+            }
+            return JSONResponse(
+                {
+                    "run_id": run_id,
+                    "status": "added",
+                    "total": len(job_items),
+                    "added": added,
+                    "items": job_items,
+                    "invalid": invalid,
+                    "duplicates": duplicates,
+                }
+            )
+        claimed_keys: list[str] = []
+        runnable: list[dict[str, Any]] = []
+        with _ACTIVE_LOCK:
+            for item in job_items:
+                key = _video_key(item)
+                if key in _ACTIVE_VIDEO_KEYS:
+                    duplicates += 1
+                    item["status"] = "duplicate"
+                    item["error"] = "Video dang duoc xu ly trong job khac."
+                    continue
+                _ACTIVE_VIDEO_KEYS.add(key)
+                claimed_keys.append(key)
+                runnable.append(item)
+        if not runnable:
+            raise HTTPException(409, "Video dang duoc xu ly trong job khac.")
+        job_items = runnable
+        JOBS[run_id] = {
+            "run_id": run_id,
+            "status": "queued",
+            "total": len(job_items),
+            "completed": 0,
+            "current": "",
+            "items": job_items,
+            "duplicates": duplicates,
+            "invalid": invalid,
+            "created_at": iso(),
+            "detail": "",
+        }
+        try:
+            thread = threading.Thread(
+                target=_run_enqueue_job,
+                args=(config, logger, run_id, job_items, claimed_keys),
+                daemon=True,
+            )
+            thread.start()
+        except Exception:
+            with _ACTIVE_LOCK:
+                for key in claimed_keys:
+                    _ACTIVE_VIDEO_KEYS.discard(key)
+            JOBS.pop(run_id, None)
+            raise
+        return JSONResponse(
+            {
+                "run_id": run_id,
+                "status": "queued",
+                "total": len(job_items),
+                "items": job_items,
+                "invalid": invalid,
+                "duplicates": duplicates,
+            }
+        )
+
+    @app.post("/api/run")
+    async def run(request: Request) -> JSONResponse:
+        try:
+            payload = await request.json()
+        except Exception as exc:
+            raise HTTPException(400, "JSON khong hop le.") from exc
+        if not isinstance(payload, dict):
+            raise HTTPException(400, "Payload phai la object JSON.")
+        urls = payload.get("urls")
+        if urls is not None and not isinstance(urls, list):
+            raise HTTPException(400, "'urls' phai la mang.")
+        run_id = uuid.uuid4().hex[:12]
+        JOBS[run_id] = {
+            "run_id": run_id,
+            "status": "queued",
+            "detail": "",
+            "total": 0,
+            "completed": 0,
+            "current": "",
+            "items": [],
+            "created_at": iso(),
+        }
+
+        def worker() -> None:
+            job = JOBS[run_id]
+            job["status"] = "running"
+            pipeline: Pipeline | None = None
+            try:
+                pipeline = Pipeline(config, logger, dry_run=None)
+                if payload.get("url") or payload.get("text") or payload.get("video_ids"):
+                    entries, _, _ = _entries_from_payload(payload)
+                    for entry in entries[:1]:
+                        platform = str(entry.get("platform") or "douyin")
+                        job["total"] = 1
+                        job["items"] = [
+                            {
+                                "video_id": entry.get("video_id", ""),
+                                "url": entry.get("normalized_url", ""),
+                                "platform": platform,
+                                "status": "processing",
+                                "error": "",
+                            }
+                        ]
+                        job["current"] = str(entry.get("video_id") or "")
+                        stats = pipeline.run_url(
+                            str(entry.get("normalized_url") or entry.get("raw") or ""),
+                            platform,
+                        )
+                        job["items"][0]["status"] = "ready"
+                        job["completed"] = 1
+                        job["current"] = ""
+                else:
+                    if payload.get("urls_file"):
+                        urls_file = Path(str(payload["urls_file"]))
+                    else:
+                        urls = payload.get("urls") or []
+                        urls_file = (
+                            config.state.db_path.parent
+                            / "dashboard_urls"
+                            / f"{run_id}.txt"
+                        )
+                        urls_file.parent.mkdir(parents=True, exist_ok=True)
+                        urls_file.write_text(
+                            "\n".join(str(url) for url in urls), encoding="utf-8"
+                        )
+                    stats = pipeline.run_batch(urls_file, None)
+                    job["total"] = int(getattr(stats, "total", 0))
+                    job["completed"] = int(getattr(stats, "processed", 0))
+                job.update(status="done", detail=stats.as_dict())
+            except Exception as exc:
+                job.update(status="failed", detail=str(exc)[:500])
+            finally:
+                job["current"] = ""
+                job["finished_at"] = iso()
+                if pipeline is not None:
+                    try:
+                        pipeline.close()
+                    except Exception:
+                        pass
+
+        threading.Thread(target=worker, daemon=True).start()
+        return JSONResponse({"run_id": run_id})
+
+    @app.post("/api/videos/{video_id}/rerun-mask")
+    def rerun_mask(video_id: str, reextract: bool = False) -> JSONResponse:
+        lock_key = f"rerun:{video_id}"
+        with _ACTIVE_LOCK:
+            if lock_key in _ACTIVE_VIDEO_KEYS or any(
+                key.rsplit(":", 1)[-1] == video_id for key in _ACTIVE_VIDEO_KEYS
+            ):
+                raise HTTPException(409, "Video dang duoc xu ly.")
+            _ACTIVE_VIDEO_KEYS.add(lock_key)
+        try:
+            try:
+                result = rerun_mask_for_video(
+                    config, logger, video_id, reextract=reextract
+                )
+            except LookupError as exc:
+                raise HTTPException(404, str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(409, str(exc)) from exc
+            except HTTPException:
+                raise
+            except Exception as exc:
+                raise HTTPException(500, str(exc)[:400]) from exc
+        finally:
+            with _ACTIVE_LOCK:
+                _ACTIVE_VIDEO_KEYS.discard(lock_key)
+        return JSONResponse(result)
+
+    @app.post("/api/videos/{video_id}/open-folder")
+    def open_folder(video_id: str) -> JSONResponse:
+        directory = _find_video_dir(config, video_id)
+        if directory is None:
+            raise HTTPException(404, "video not found")
+        try:
+            if os.name == "nt":
+                os.startfile(str(directory))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(directory)])
+            else:
+                subprocess.Popen(["xdg-open", str(directory)])
+        except Exception as exc:
+            raise HTTPException(500, "Khong mo duoc folder.") from exc
+        return JSONResponse({"ok": True})
+
+    @app.get("/api/status/{run_id}")
+    def status(run_id: str) -> JSONResponse:
+        if run_id not in JOBS:
+            raise HTTPException(404, "run not found")
+        job = JOBS[run_id]
+        total = int(job.get("total") or 0)
+        completed = int(job.get("completed") or 0)
+        payload = dict(job)
+        payload["progress"] = round(completed / total, 4) if total > 0 else 0.0
+        return JSONResponse(payload)
+
+    return app
+
+
+def run_dashboard(
+    config: Config,
+    logger: logging.Logger,
+    *,
+    port: int | None = None,
+    open_browser: bool = True,
+) -> None:
+    import uvicorn
+
+    app = create_app(config, logger)
+    actual_port = port or config.dashboard.port
+    if open_browser:
+        threading.Timer(
+            1.0,
+            lambda: webbrowser.open(f"http://{config.dashboard.host}:{actual_port}"),
+        ).start()
+    uvicorn.run(app, host=config.dashboard.host, port=actual_port, log_level="info")
