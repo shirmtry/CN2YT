@@ -227,3 +227,43 @@ def test_run_batch_title_override_passed(tmp_path: Path) -> None:
     assert report.items[0].title_override == "Custom"
     payload = json.loads(Path(report.report_path).read_text(encoding="utf-8"))
     assert payload["items"][0]["title_override"] == "Custom"
+
+
+
+def test_run_batch_after_approve_is_not_skipped(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    pipeline = Pipeline(config, logging.getLogger("test"), dry_run=True)
+    calls: list[tuple[str, str, str]] = []
+    pipeline.run_url = fake_run_url_factory(pipeline, calls)  # type: ignore[assignment]
+    with StateDB(config.state.db_path) as state:
+        candidate = Candidate(
+            platform="douyin",
+            video_id="7716634663485757689",
+            url="https://www.douyin.com/video/7716634663485757689",
+        )
+        state.add_candidate(candidate)
+        state.block(
+            candidate.key,
+            STATUS_BLOCKED_LICENSE,
+            "no license",
+            category="license",
+        )
+        assert state.approve(candidate.key)
+        row = state.get(candidate.key)
+        assert row is not None
+        assert row["status"] == "discovered"
+        assert row["license_override"] is True
+    urls = tmp_path / "urls.txt"
+    urls.write_text(
+        "https://www.douyin.com/video/7716634663485757689\n", encoding="utf-8"
+    )
+    try:
+        report = pipeline.run_batch(urls, "douyin")
+    finally:
+        pipeline.close()
+    assert calls == [
+        ("https://www.douyin.com/video/7716634663485757689", "douyin", "")
+    ]
+    assert report.processed == 1
+    assert report.skipped == 0
+    assert report.uploaded == 1

@@ -88,6 +88,74 @@ Linux/macOS: dùng `python3 -m venv .venv`, `source .venv/bin/activate`, tương
 
 ---
 
+## Chạy nhanh bằng START.bat
+
+Yêu cầu: đã tạo `.venv` + cài `requirements.txt` và đã có `config/config.yaml` (chạy `python -m cn2yt init` nếu chưa có). Double-click `START.bat` ở thư mục gốc hoặc dùng 4 cách sau:
+
+1. **Menu tương tác**: double-click `START.bat` (không tham số) rồi chọn:
+   - `[1]` Mở Dashboard: nếu port 8765 chưa `LISTENING` sẽ khởi động `cn2yt-dashboard` ở cửa sổ minimized, chờ tối đa 20 giây rồi mở trình duyệt tới `http://127.0.0.1:8765`. Nếu dashboard đã chạy thì không khởi động trùng. Dán link trực tiếp vào ô **Thêm video** trên giao diện.
+   - `[2]` Nhập/dán nhiều dòng link/ID trong terminal, mỗi dòng một link; nhập dòng trống để kết thúc.
+   - `[3]` Nhập đường dẫn file `.txt` (có thể kéo-thả file vào cửa sổ).
+   - `[4]` Thoát.
+2. **Kéo-thả link hoặc ID vào `START.bat`** (hoặc chạy `START.bat "https://www.douyin.com/jingxuan?modal_id=..."`): link/ID được ghi an toàn UTF-8 vào file tạm trong `%TEMP%` (không dùng `echo` nên không vỡ chuỗi có `&`, `?`, `=`), sau đó chạy dry-run, hiển thị cảnh báo Reused Content và hỏi `Approve va chay full pipeline? (y/N)`.
+3. **Kéo-thả file `.txt` vào `START.bat`** (hoặc `START.bat "urls.txt"`): hỗ trợ đường dẫn có dấu cách; file phải tồn tại và không phải thư mục.
+4. **Dán nhiều dòng vào menu `[2]`**: nhập từng dòng link/ID, kết thúc bằng dòng trống; script ghi file tạm bằng Python (UTF-8), sau đó chạy dry-run và hỏi approve.
+
+Luồng batch của `START.bat`:
+
+- **BƯỚC 1/3**: `batch --source douyin --urls-file <src> --dry-run` (mô phỏng, không tải/không upload). Nếu Python trả mã lỗi khác 0, script in thông báo, vẫn giữ output để xem và **không tự động approve**.
+- **BƯỚC 2/3**: cảnh báo YouTube Reused Content và hỏi `y/N`; nhập `N` (hoặc Enter) sẽ kết thúc an toàn.
+- **BƯỚC 3/3**: chỉ khi nhập `y/Y`, chạy `batch-approve --yes` rồi `batch` full pipeline; sau đó in `HOAN THANH` kèm `data\final\douyin\` và URL dashboard.
+- File tạm `%TEMP%\cn2yt_start_*.txt` luôn được xóa khi kết thúc. Script không hardcode API key, không đọc/in nội dung `.env` hay cookie.
+- Mã thoát khi truyền tham số: thiếu `.venv` → `1`, thiếu `config\config.yaml` hoặc tham số không phải file/link/ID hợp lệ → `2`, dry-run/approve/pipeline lỗi → `1`, thành công hoặc người dùng nhập `N` → `0`.
+
+Biến môi trường tùy chọn `PORT` (mặc định `8765`) đồng bộ cả dashboard và `DASH_URL`:
+
+```powershell
+$env:PORT = "8766"
+.\START.bat
+```
+
+### Tạo shortcut Desktop
+
+```powershell
+$ws = New-Object -ComObject WScript.Shell
+$lnk = $ws.CreateShortcut((Join-Path ([Environment]::GetFolderPath("Desktop")) "CN2YT.lnk"))
+$lnk.TargetPath = "C:\Users\dinht\Desktop\TOOL\START.bat"
+$lnk.WorkingDirectory = "C:\Users\dinht\Desktop\TOOL"
+$lnk.IconLocation = "C:\Windows\System32\shell32.dll,137"
+$lnk.Save()
+```
+
+### Tắt dashboard
+
+- Đóng cửa sổ minimized có tiêu đề `cn2yt-dashboard`, hoặc tìm PID đang listen port rồi dừng:
+
+```powershell
+netstat -ano | findstr ":8765 " | findstr LISTENING
+taskkill /PID <PID> /T /F
+```
+
+### Troubleshooting START.bat
+
+| Hiện tượng | Cách xử lý |
+|---|---|
+| Port 8765 bị chiếm / dashboard không sẵn sàng sau 20 giây | Đóng tiến trình đang giữ port, hoặc đặt `PORT=8766` (hoặc port trống khác) trước khi chạy `START.bat` |
+| Thiếu `.venv` (mã thoát 1) | Tạo venv và cài `requirements.txt` theo mục Cài đặt nhanh |
+| Thiếu `config\config.yaml` (mã thoát 2) | Chạy `.\.venv\Scripts\python.exe -m cn2yt init` |
+| Python báo lỗi khi chạy | Chạy `.\.venv\Scripts\python.exe -m cn2yt doctor`, sau đó chạy trực tiếp lệnh `batch --dry-run` để xem traceback |
+| Kéo-thả file báo không tìm thấy | Kiểm tra đường dẫn còn tồn tại; không kéo thả thư mục; nhập `N` khi được hỏi approve để thoát an toàn |
+| Dry-run lỗi | Đọc output phía trên; script không tự approve. Sửa lỗi rồi chạy lại |
+| Cửa sổ đóng quá nhanh | Chạy từ PowerShell/cmd để xem đầy đủ output; script có `pause` trước khi thoát |
+
+Kiểm tra nhanh `START.bat` (không cần approve thật, không đụng `.env`/`secrets/`):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\test_start_bat.ps1
+```
+
+---
+
 ## Cấu hình chính (`config/config.yaml`)
 
 File mẫu đầy đủ: `config/config.example.yaml`. Các mục chính:
@@ -333,15 +401,17 @@ Giao diện gồm:
 | Method | Route | Chức năng |
 |---|---|---|
 | GET | `/` | Trang dashboard |
-| GET | `/api/videos?status=&q=&sort=` | Danh sách video đã lọc/sắp xếp; `status` thuộc `all/ready/partial/blocked/failed/processing`, `sort` thuộc `stt/time/title/duration`, `q` tối đa 200 ký tự |
-| GET | `/api/stats` | Thống kê nhanh |
+| GET | `/api/videos?status=&q=&sort=` | Danh sách video đã lọc/sắp xếp; `status` thuộc `all/ready/partial/blocked/failed/processing/blocked_failed/skipped`, `sort` thuộc `stt/stt_desc/time/title/duration`, `q` tối đa 200 ký tự. Mỗi video có `reason_code`, `reason_message`, `action_hint`, `can_approve`, `can_retry_download` |
+| GET | `/api/stats` | Thống kê nhanh (`total/ready/partial/processing/blocked_failed/skipped`...) + trạng thái cấu hình cookie Douyin (không lộ nội dung) |
 | GET | `/api/videos/{video_id}` | Chi tiết 1 video |
 | GET | `/media/{video_id}/edited.mp4` | Stream video final |
 | GET | `/media/{video_id}/thumbnail.jpg` | Thumbnail (tự tạo/tự động placeholder) |
-| POST | `/api/parse-input` | Parse text/URL/ID, trả `entries`, `invalid`, `duplicates`, `warnings`, `stt_preview` |
-| POST | `/api/enqueue` | Thêm video vào hàng đợi; `run=true` chạy nền, `run=false` chỉ thêm State DB. Chống trùng loại trừ: trả 409 nếu trùng/đang xử lý |
+| POST | `/api/parse-input` | Parse text/URL/ID, trả `entries` kèm trạng thái dự kiến (`expected_action`, `expected_label`, `needs_approval`...), `invalid`, `duplicates`, `warnings`, `stt_preview` |
+| POST | `/api/enqueue` | Thêm video vào hàng đợi; `run=true` chạy nền, `run=false` chỉ thêm State DB, `retry=true` reset video lỗi tải để thử lại. Video `blocked_license` không tự chạy mà trả `needs_approval=true` |
+| POST | `/api/videos/{video_id}/approve` | Body `{confirm:true, note?, run_after?}`; chỉ hợp lệ với `blocked_license`, reset state + `license_override=1`; `run_after=true` enqueue chạy lại và trả `run_id` |
+| POST | `/api/videos/{video_id}/retry` | Body `{force?:true}`; chỉ hợp lệ với blocked/failed do tải (không phải license), reset state và enqueue chạy lại |
 | POST | `/api/run` | Chạy pipeline cho `url`/`text`/`video_ids`/`urls`/`urls_file`; JSON phải là object, `urls` phải là mảng |
-| POST | `/api/videos/{video_id}/rerun-mask?reextract=` | Rerun mask bằng segments cũ hoặc OCR lại; có khóa chống chạy đồng thời (409) |
+| POST | `/api/videos/{video_id}/rerun-mask?reextract=` | Rerun mask bằng segments cũ hoặc OCR lại; thiếu video gốc sạch trả 400; có khóa chống chạy đồng thời (409) |
 | POST | `/api/videos/{video_id}/open-folder` | Mở thư mục final (Windows/macOS/Linux) |
 | GET | `/api/status/{run_id}` | Tiến độ job nền (`status`, `progress`, `items`, `detail`) |
 
@@ -476,7 +546,8 @@ TOOL/
 │  ├─ link_parser.py      # input thông minh
 │  ├─ localizer.py        # dịch + hashtag
 │  ├─ dashboard.py        # FastAPI API + media
-│  ├─ dashboard_ui.py     # HTML/CSS/JS dashboard
+│  ├─ dashboard_ui.py     # render HTML từ dashboard_assets
+│  ├─ dashboard_assets/   # index.html, style.css, components.css, app.js, app_actions.js (offline, không CDN)
 │  ├─ uploader.py         # YouTube OAuth + resumable upload
 │  ├─ license_gate.py     # kiểm tra giấy phép
 │  ├─ state.py            # SQLite state (audit, backoff)
@@ -486,8 +557,9 @@ TOOL/
 │  └─ config.yaml         # tạo bởi `init` (KHÔNG commit)
 ├─ data/                  # work/, final/, batch_reports/, crawl/, logs/, state.sqlite3 (KHÔNG commit)
 ├─ secrets/               # client_secret.json, cookies (KHÔNG commit)
-├─ scripts/               # run_once.ps1, run_daemon.ps1
+├─ scripts/               # run_once.ps1, run_daemon.ps1, test_start_bat.ps1
 ├─ tests/                 # pytest
+├─ START.bat              # menu nhanh: dashboard, dán link, kéo-thả link/file
 ├─ requirements*.txt
 └─ README.md
 ```

@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 
 from .models import (
-    BLOCKED_STATUSES,
     STATUS_BLOCKED_LICENSE,
     STATUS_DISCOVERED,
     STATUS_FAILED,
@@ -16,6 +15,7 @@ from .models import (
     STATUS_UPLOADED,
     Candidate,
 )
+from .reason_codes import classify_status
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS videos (
@@ -142,6 +142,30 @@ class StateDB:
             (video_key, action, detail[:2000], iso()),
         )
 
+    def audit(self, video_key: str | None, action: str, detail: str = "") -> None:
+        with self._lock, self._conn:
+            self._audit(action, video_key, detail)
+
+    def _meta_for(self, video_key: str) -> dict[str, Any]:
+        row = self.get(video_key)
+        if not row:
+            return {}
+        meta = row.get("meta")
+        return dict(meta) if isinstance(meta, dict) else {}
+
+    def _clear_status_info_fields(
+        self, video_key: str, fields: dict[str, Any]
+    ) -> dict[str, Any]:
+        if "meta" in fields and isinstance(fields["meta"], dict):
+            meta = dict(fields["meta"])
+        else:
+            meta = self._meta_for(video_key)
+            if not meta:
+                return fields
+        meta.pop("status_info", None)
+        fields["meta"] = meta
+        return fields
+
     def add_candidate(self, candidate: Candidate) -> bool:
         now = iso()
         with self._lock, self._conn:
@@ -223,23 +247,29 @@ class StateDB:
         if retryable and attempts < max_attempts:
             delay = BACKOFF_MINUTES[min(attempts - 1, len(BACKOFF_MINUTES) - 1)]
             next_retry = iso(utc_now() + timedelta(minutes=delay))
+        meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+        meta = dict(meta)
+        meta["status_info"] = classify_status(STATUS_FAILED, str(error))
         self.update(
             video_key,
             status=STATUS_FAILED,
             attempts=attempts,
             error=str(error)[:2000],
             next_retry_at=next_retry,
+            meta=meta,
         )
         with self._lock, self._conn:
             self._audit("failed", video_key, f"attempt={attempts} retry_at={next_retry} error={str(error)[:500]}")
         return self.get(video_key)
 
     def set_ready(self, video_key: str, **fields: Any) -> bool:
+        fields = self._clear_status_info_fields(video_key, dict(fields))
         return self.update(video_key, status=STATUS_READY, error=None, next_retry_at=None, **fields)
 
     def set_uploaded(self, video_key: str, video_id: str, url: str) -> bool:
         with self._lock, self._conn:
             self._audit("uploaded", video_key, f"{video_id} {url}")
+        fields = self._clear_status_info_fields(video_key, {})
         return self.update(
             video_key,
             status=STATUS_UPLOADED,
@@ -247,6 +277,7 @@ class StateDB:
             youtube_url=url,
             error=None,
             next_retry_at=None,
+            **fields,
         )
 
     def set_blocked(self, video_key: str, reason: str, license_name: str = "") -> bool:
@@ -267,11 +298,14 @@ class StateDB:
     ) -> bool:
         with self._lock, self._conn:
             self._audit(f"blocked:{category or status}", video_key, reason[:500])
+        meta = self._meta_for(video_key)
+        meta["status_info"] = classify_status(status, reason)
         return self.update(
             video_key,
             status=status,
             error=str(reason)[:2000],
             next_retry_at=None,
+            meta=meta,
         )
 
     def pending_keys(self, limit: int, include_ready: bool = True) -> list[str]:
@@ -309,25 +343,32 @@ class StateDB:
                 self._audit("retry_failed", None, f"count={count}")
             return count
 
-    def approve(self, video_key: str) -> bool:
+    def approve(self, video_key: str, note: str = "") -> bool:
         row = self.get(video_key)
         if row is None:
             return False
         status = row["status"]
         fields: dict[str, Any] = {"license_override": 1}
-        if status in (*BLOCKED_STATUSES, STATUS_FAILED):
+        if status in (STATUS_BLOCKED_LICENSE, STATUS_FAILED):
             fields.update(status=STATUS_DISCOVERED, error=None, attempts=0, next_retry_at=None)
+            fields = self._clear_status_info_fields(video_key, fields)
+        detail = "manual override"
+        note_text = str(note or "").strip()
+        if note_text:
+            detail += f": {note_text[:300]}"
         with self._lock, self._conn:
-            self._audit("license_approved", video_key, "manual override")
+            self._audit("license_approved", video_key, detail)
         return self.update(video_key, **fields)
 
     def reset(self, video_key: str, status: str = STATUS_DISCOVERED) -> bool:
+        fields = self._clear_status_info_fields(video_key, {})
         return self.update(
             video_key,
             status=status,
             attempts=0,
             next_retry_at=None,
             error=None,
+            **fields,
         )
 
     def mark_cleaned(self, video_key: str) -> bool:

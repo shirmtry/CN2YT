@@ -28,6 +28,9 @@ cn2yt = "cn2yt.cli:main"
 [tool.setuptools.packages.find]
 include = ["cn2yt*"]
 
+[tool.setuptools.package-data]
+cn2yt = ["dashboard_assets/*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"

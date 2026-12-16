@@ -21,9 +21,15 @@ from .dubbing import probe_duration_ms
 from .library_index import load_index
 from .link_parser import parse_video_ids
 from .localizer import Localizer
-from .models import Candidate
+from .models import (
+    BLOCKED_STATUSES,
+    STATUS_BLOCKED_LICENSE,
+    STATUS_FAILED,
+    Candidate,
+)
 from .orchestrator import Pipeline
-from .state import StateDB, iso
+from .reason_codes import classify_status, reason_fields, stored_status_info
+from .state import StateDB, iso, utc_now
 from .subtitles import (
     SubtitleError,
     build_ass_file,
@@ -42,14 +48,46 @@ from .utils import detect_platform, safe_name
 JOBS: dict[str, dict[str, Any]] = {}
 _ACTIVE_LOCK = threading.Lock()
 _ACTIVE_VIDEO_KEYS: set[str] = set()
+_ACTIVE_JOB_ID: str | None = None
 MAX_PASTE_CHARS = 200_000
 _VALID_STATUS_FILTERS = {
     "all", "*", "ready", "partial", "blocked", "failed", "processing", "other",
+    "blocked_failed", "skipped",
 }
 _VALID_SORTS = {
-    "stt", "time", "created", "created_at", "updated", "updated_at",
-    "title", "name", "duration", "length", "id", "video_id",
+    "stt", "stt_asc", "stt_desc", "time", "created", "created_at", "updated",
+    "updated_at", "title", "name", "duration", "length", "id", "video_id",
 }
+
+
+def _duration_text(seconds: Any) -> str:
+    try:
+        value = float(seconds or 0.0)
+    except (TypeError, ValueError):
+        return ""
+    if value <= 0:
+        return ""
+    total = int(round(value))
+    hours, remainder = divmod(total, 3600)
+    minutes, secs = divmod(remainder, 60)
+    if hours > 0:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes:02d}:{secs:02d}"
+
+
+def _string_list(value: Any, limit: int = 20) -> list[str]:
+    items: list[str] = []
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        return items
+    for item in value:
+        text = str(item or "").strip()
+        if text and text not in items:
+            items.append(text)
+        if len(items) >= limit:
+            break
+    return items
 
 
 def _video_key(item: dict[str, Any]) -> str:
@@ -57,6 +95,50 @@ def _video_key(item: dict[str, Any]) -> str:
     if platform in ("", "unknown"):
         platform = detect_platform(str(item.get("url") or "")) or "douyin"
     return f"{platform}:{item.get('video_id', '')}"
+
+
+class RerunSourceMissingError(ValueError):
+    pass
+
+
+def _reason_for_row(row: dict[str, Any] | None) -> dict[str, Any]:
+    if not isinstance(row, dict):
+        return reason_fields({})
+    return reason_fields(
+        classify_status(
+            row.get("status"),
+            row.get("error"),
+            stored=stored_status_info(row),
+            retry_at=row.get("next_retry_at"),
+        )
+    )
+
+
+def _find_state_row(
+    config: Config, video_id: str
+) -> tuple[str | None, dict[str, Any] | None]:
+    try:
+        with StateDB(config.state.db_path) as state:
+            rows = [
+                row
+                for row in state.all_videos()
+                if str(row.get("video_id") or "") == str(video_id)
+            ]
+    except Exception:
+        return None, None
+    if not rows:
+        return None, None
+    rows.sort(key=lambda row: (0 if row.get("platform") == "douyin" else 1, str(row.get("video_key") or "")))
+    row = rows[0]
+    return str(row.get("video_key") or ""), row
+
+
+def _state_rows_by_key(config: Config) -> dict[str, dict[str, Any]]:
+    try:
+        with StateDB(config.state.db_path) as state:
+            return {str(row["video_key"]): row for row in state.all_videos()}
+    except Exception:
+        return {}
 
 PLACEHOLDER_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360">'
@@ -68,6 +150,21 @@ PLACEHOLDER_SVG = (
     'font-family="Segoe UI,Arial" font-size="34" font-weight="700">cn2yt</text>'
     "</svg>"
 )
+
+
+async def _read_optional_json(request: Request) -> dict[str, Any]:
+    raw = await request.body()
+    if not raw or not raw.strip():
+        return {}
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise HTTPException(400, "JSON khong hop le.") from exc
+    if payload is None:
+        return {}
+    if not isinstance(payload, dict):
+        raise HTTPException(400, "Payload phai la object JSON.")
+    return payload
 
 
 def _load_json(path: Path) -> dict[str, Any]:
@@ -127,6 +224,9 @@ def ensure_thumbnail(
                     seek,
                     "-i",
                     str(video),
+                    "-vf",
+                    "scale=320:180:force_original_aspect_ratio=decrease,"
+                    "pad=320:180:(ow-iw)/2:(oh-ih)/2",
                     "-frames:v",
                     "1",
                     "-q:v",
@@ -208,6 +308,8 @@ def collect_videos(config: Config) -> list[dict[str, Any]]:
         display_status = status
         reason = str((row or {}).get("error") or "")
         dubbing_status = str(merged_dubbing.get("status") or "")
+        mask_fix = metadata.get("mask_fix") if isinstance(metadata.get("mask_fix"), dict) else {}
+        mask_fixed = bool(mask_fix.get("fixed"))
         if status in ("ready", "uploaded") and dubbing_status == "partial":
             display_status = "partial"
             parts = []
@@ -229,10 +331,8 @@ def collect_videos(config: Config) -> list[dict[str, Any]]:
             reason = f"Dubbing {dubbing_status}: " + "; ".join(
                 str(item)[:120] for item in (merged_dubbing.get("warnings") or [])[:2]
             )
-        if not reason:
-            mask_fix = metadata.get("mask_fix") or {}
-            if isinstance(mask_fix, dict) and mask_fix.get("fixed"):
-                reason = str(mask_fix.get("note") or "Da fix mask theo OCR bbox")
+        if not reason and mask_fixed:
+            reason = str(mask_fix.get("note") or "Da fix mask theo OCR bbox")
         segments: list[Any] = []
         segments_path = directory / "segments.json"
         if segments_path.is_file():
@@ -266,6 +366,32 @@ def collect_videos(config: Config) -> list[dict[str, Any]]:
             (directory / candidate).is_file()
             for candidate in ("thumbnail.jpg", "thumbnail.png", "cover.jpg", "thumbnail.webp")
         )
+        duration_s = round(
+            probe_duration_ms(video_file, config.editor.ffprobe_path) / 1000, 2
+        )
+        voice_used = str(
+            merged_dubbing.get("voice_used") or merged_dubbing.get("voice") or ""
+        )
+        provider = str(
+            translation.get("provider_used") or metadata.get("translation_provider") or ""
+        )
+        warnings: list[str] = []
+        for source_warnings in (
+            merged_dubbing.get("warnings"),
+            sub_info.get("warnings"),
+            translation.get("warnings"),
+        ):
+            for warning in _string_list(source_warnings):
+                if warning not in warnings:
+                    warnings.append(warning)
+        notes: list[str] = []
+        if reason:
+            notes.append(reason)
+        if mask_fixed:
+            mask_note = str(mask_fix.get("note") or "Da fix mask theo OCR bbox")
+            if reason != mask_note and not any("fix mask" in note.casefold() for note in notes):
+                notes.append(f"Đã fix mask: {mask_note}")
+        status_info = reason_fields(classify_status(display_status, reason))
         videos.append(
             {
                 "stt": stt,
@@ -274,17 +400,27 @@ def collect_videos(config: Config) -> list[dict[str, Any]]:
                 "platform": source,
                 "url": source_info.get("url") or (row or {}).get("source_url") or "",
                 "title": metadata.get("title") or (row or {}).get("title") or video_id,
-                "duration": round(
-                    probe_duration_ms(video_file, config.editor.ffprobe_path) / 1000, 2
-                ),
+                "duration": duration_s,
+                "duration_s": duration_s,
+                "duration_text": _duration_text(duration_s),
                 "status": display_status,
+                "state_status": status,
                 "status_group": _status_group(display_status),
                 "reason": reason,
-                "translation_provider": translation.get("provider_used")
-                or metadata.get("translation_provider"),
-                "source_gender": merged_dubbing.get("source_gender", ""),
-                "voice_used": merged_dubbing.get("voice_used")
-                or merged_dubbing.get("voice", ""),
+                "reason_code": status_info["reason_code"],
+                "reason_message": status_info["reason_message"],
+                "action_hint": status_info["action_hint"],
+                "can_approve": status_info["can_approve"],
+                "can_retry_download": status_info["can_retry_download"],
+                "needs_approval": status_info["can_approve"],
+                "notes": notes,
+                "warnings": warnings,
+                "translation_provider": provider,
+                "provider": provider,
+                "source_gender": str(merged_dubbing.get("source_gender") or ""),
+                "voice_used": voice_used,
+                "voice": voice_used,
+                "dubbing_status": dubbing_status,
                 "phrases_count": phrases_count if phrases_count is not None else 0,
                 "segments_count": len(segments),
                 "trimmed_count": trimmed_count or 0,
@@ -292,10 +428,15 @@ def collect_videos(config: Config) -> list[dict[str, Any]]:
                 or state_sub.get("target_language", ""),
                 "mask_mode": sub_info.get("mask_mode") or state_sub.get("mask_mode") or "",
                 "ocr_mode": sub_info.get("ocr_mode") or state_sub.get("ocr_mode") or "",
+                "mask_fixed": mask_fixed,
+                "folder": str(directory),
                 "files": sorted(path.name for path in directory.iterdir() if path.is_file()),
                 "thumbnail_url": f"/media/{video_id}/thumbnail.jpg",
                 "has_thumbnail": has_thumbnail,
+                "has_file": True,
                 "has_video": True,
+                "source_info": source_info,
+                "youtube_metadata": metadata,
                 "created_at": (row or {}).get("updated_at", ""),
                 "updated_at": (row or {}).get("updated_at", ""),
             }
@@ -309,9 +450,20 @@ def collect_videos(config: Config) -> list[dict[str, Any]]:
         status = str(row.get("status") or "")
         if status in ("ready", "uploaded", "skipped"):
             continue
-        meta = row.get("meta") or {}
-        localization = meta.get("localization") or {}
-        dubbing = meta.get("dubbing") or {}
+        meta = row.get("meta") if isinstance(row.get("meta"), dict) else {}
+        localization = meta.get("localization") if isinstance(meta.get("localization"), dict) else {}
+        dubbing = meta.get("dubbing") if isinstance(meta.get("dubbing"), dict) else {}
+        mask_fix = meta.get("mask_fix") if isinstance(meta.get("mask_fix"), dict) else {}
+        state_reason = str(row.get("error") or "")
+        state_notes = [state_reason] if state_reason else []
+        if mask_fix.get("fixed"):
+            mask_note = str(mask_fix.get("note") or "Da fix mask theo OCR bbox")
+            if state_reason != mask_note:
+                state_notes.append(f"Đã fix mask: {mask_note}")
+        duration_s = round(float(row.get("duration") or 0), 2)
+        state_voice = str(dubbing.get("voice_used") or dubbing.get("voice") or "")
+        state_provider = str(localization.get("translation_provider") or "")
+        state_info = _reason_for_row(row)
         videos.append(
             {
                 "stt": reverse.get(video_id, ""),
@@ -320,23 +472,42 @@ def collect_videos(config: Config) -> list[dict[str, Any]]:
                 "platform": source,
                 "url": row.get("source_url") or "",
                 "title": row.get("title") or video_id,
-                "duration": round(float(row.get("duration") or 0), 2),
+                "duration": duration_s,
+                "duration_s": duration_s,
+                "duration_text": _duration_text(duration_s),
                 "status": status or "failed",
+                "state_status": status or "failed",
                 "status_group": _status_group(status or "failed"),
-                "reason": str(row.get("error") or ""),
-                "translation_provider": localization.get("translation_provider") or "",
-                "source_gender": dubbing.get("source_gender", ""),
-                "voice_used": dubbing.get("voice_used") or dubbing.get("voice", ""),
+                "reason": state_reason,
+                "reason_code": state_info["reason_code"],
+                "reason_message": state_info["reason_message"],
+                "action_hint": state_info["action_hint"],
+                "can_approve": state_info["can_approve"],
+                "can_retry_download": state_info["can_retry_download"],
+                "needs_approval": state_info["can_approve"],
+                "notes": state_notes,
+                "warnings": _string_list(dubbing.get("warnings")),
+                "translation_provider": state_provider,
+                "provider": state_provider,
+                "source_gender": str(dubbing.get("source_gender") or ""),
+                "voice_used": state_voice,
+                "voice": state_voice,
+                "dubbing_status": str(dubbing.get("status") or ""),
                 "phrases_count": 0,
                 "segments_count": 0,
                 "trimmed_count": 0,
                 "target_language": "",
                 "mask_mode": "",
                 "ocr_mode": "",
+                "mask_fixed": bool(mask_fix.get("fixed")),
+                "folder": "",
                 "files": [],
                 "thumbnail_url": f"/media/{video_id}/thumbnail.jpg",
                 "has_thumbnail": False,
+                "has_file": False,
                 "has_video": False,
+                "source_info": {},
+                "youtube_metadata": {},
                 "created_at": row.get("updated_at", ""),
                 "updated_at": row.get("updated_at", ""),
             }
@@ -362,32 +533,59 @@ def filter_videos(
     filtered = list(videos)
     status_value = (status or "all").strip().lower()
     if status_value and status_value not in ("all", "*"):
-        filtered = [
-            item
-            for item in filtered
-            if _status_group(str(item.get("status") or "")) == status_value
-            or str(item.get("status") or "").lower() == status_value
-        ]
+        if status_value == "blocked_failed":
+            filtered = [
+                item
+                for item in filtered
+                if _status_group(str(item.get("status") or "")) in ("blocked", "failed")
+            ]
+        elif status_value == "skipped":
+            filtered = [
+                item
+                for item in filtered
+                if _status_group(str(item.get("status") or "")) == "other"
+                or str(item.get("status") or "").lower() == "skipped"
+            ]
+        else:
+            filtered = [
+                item
+                for item in filtered
+                if _status_group(str(item.get("status") or "")) == status_value
+                or str(item.get("status") or "").lower() == status_value
+            ]
     query = (q or "").strip().casefold()
     if query:
         def matches(item: dict[str, Any]) -> bool:
-            haystack = " ".join(
-                str(item.get(key) or "")
-                for key in (
-                    "title",
-                    "video_id",
-                    "stt",
-                    "source",
-                    "platform",
-                    "reason",
-                    "voice_used",
-                    "translation_provider",
-                    "source_gender",
-                    "mask_mode",
-                    "ocr_mode",
-                    "status",
-                    "url",
+            extra = " ".join(
+                [
+                    *(str(note) for note in (item.get("notes") or [])),
+                    *(str(warning) for warning in (item.get("warnings") or [])),
+                ]
+            )
+            haystack = (
+                " ".join(
+                    str(item.get(key) or "")
+                    for key in (
+                        "title",
+                        "video_id",
+                        "stt",
+                        "source",
+                        "platform",
+                        "reason",
+                        "voice_used",
+                        "voice",
+                        "translation_provider",
+                        "provider",
+                        "source_gender",
+                        "mask_mode",
+                        "ocr_mode",
+                        "status",
+                        "dubbing_status",
+                        "url",
+                    )
                 )
+                + " "
+                + extra
             ).casefold()
             return query in haystack
 
@@ -409,6 +607,14 @@ def filter_videos(
         )
     elif sort_value in ("id", "video_id"):
         filtered.sort(key=lambda item: str(item.get("video_id") or ""))
+    elif sort_value == "stt_desc":
+        def stt_desc_key(item: dict[str, Any]) -> tuple[int, int, str]:
+            stt = str(item.get("stt") or "")
+            if stt.isdigit():
+                return (0, -int(stt), str(item.get("video_id") or ""))
+            return (1, 0, str(item.get("video_id") or "").lower())
+
+        filtered.sort(key=stt_desc_key)
     else:
         def stt_key(item: dict[str, Any]) -> tuple[int, int, str]:
             stt = str(item.get("stt") or "")
@@ -428,14 +634,19 @@ def video_stats(videos: list[dict[str, Any]]) -> dict[str, Any]:
         "blocked": 0,
         "failed": 0,
         "processing": 0,
+        "skipped": 0,
         "other": 0,
+        "blocked_failed": 0,
         "by_status": {},
     }
     for item in videos:
         group = _status_group(str(item.get("status") or ""))
         counts[group] = int(counts.get(group, 0)) + 1
+        if group == "other":
+            counts["skipped"] += 1
         raw = str(item.get("status") or "unknown")
         counts["by_status"][raw] = int(counts["by_status"].get(raw, 0)) + 1
+    counts["blocked_failed"] = int(counts["blocked"]) + int(counts["failed"])
     return counts
 
 
@@ -542,6 +753,96 @@ def _entries_from_payload(
     return parsed.entries, parsed.invalid, parsed.duplicates
 
 
+def _new_job_item(
+    video_id: str,
+    url: str,
+    platform: str,
+    source: str = "",
+    title_hint: str = "",
+) -> dict[str, Any]:
+    return {
+        "video_id": video_id,
+        "url": url,
+        "platform": platform,
+        "source": source,
+        "title_hint": title_hint,
+        "status": "queued",
+        "error": "",
+        "reason_code": "",
+        "reason_message": "",
+        "action_hint": "",
+        "can_approve": False,
+        "can_retry_download": False,
+        "needs_approval": False,
+        "state_status": "",
+    }
+
+
+def _start_background_job(
+    config: Config,
+    logger: logging.Logger,
+    items: list[dict[str, Any]],
+    *,
+    duplicates: int = 0,
+    invalid: list[dict[str, Any]] | None = None,
+    on_claimed: Any = None,
+) -> tuple[str, list[dict[str, Any]], int]:
+    global _ACTIVE_JOB_ID
+    run_id = uuid.uuid4().hex[:12]
+    claimed_keys: list[str] = []
+    runnable: list[dict[str, Any]] = []
+    dup = duplicates
+    with _ACTIVE_LOCK:
+        if _ACTIVE_JOB_ID is not None:
+            raise HTTPException(
+                409,
+                "Dang co batch job khac chay. Vui long cho job do hoan tat.",
+            )
+        for item in items:
+            key = _video_key(item)
+            if key in _ACTIVE_VIDEO_KEYS:
+                dup += 1
+                item["status"] = "duplicate"
+                item["error"] = "Video dang duoc xu ly trong job khac."
+                continue
+            _ACTIVE_VIDEO_KEYS.add(key)
+            claimed_keys.append(key)
+            runnable.append(item)
+        if not runnable:
+            raise HTTPException(409, "Video dang duoc xu ly trong job khac.")
+        _ACTIVE_JOB_ID = run_id
+    try:
+        if on_claimed is not None:
+            on_claimed(runnable)
+        JOBS[run_id] = {
+            "run_id": run_id,
+            "status": "queued",
+            "total": len(runnable),
+            "completed": 0,
+            "current": "",
+            "items": runnable,
+            "duplicates": dup,
+            "invalid": invalid or [],
+            "created_at": iso(),
+            "detail": "",
+        }
+        thread = threading.Thread(
+            target=_run_enqueue_job,
+            args=(config, logger, run_id, runnable, claimed_keys),
+            daemon=True,
+        )
+        thread.start()
+    except Exception:
+        with _ACTIVE_LOCK:
+            for key in claimed_keys:
+                _ACTIVE_VIDEO_KEYS.discard(key)
+            if _ACTIVE_JOB_ID == run_id:
+                _ACTIVE_JOB_ID = None
+        JOBS.pop(run_id, None)
+        raise
+    return run_id, runnable, dup
+
+
 def _run_enqueue_job(
     config: Config,
     logger: logging.Logger,
@@ -549,6 +850,7 @@ def _run_enqueue_job(
     items: list[dict[str, Any]],
     claimed_keys: list[str] | None = None,
 ) -> None:
+    global _ACTIVE_JOB_ID
     job = JOBS[run_id]
     job["status"] = "running"
     job["started_at"] = iso()
@@ -582,11 +884,25 @@ def _run_enqueue_job(
                         status = "done"
                 item["status"] = status
                 item["error"] = str((row or {}).get("error") or "")[:300]
+                if row is not None:
+                    info = _reason_for_row(row)
+                    item.update(info)
+                    item["needs_approval"] = info["can_approve"]
+                    item["state_status"] = status
+                else:
+                    item.update(reason_fields(classify_status(status, item["error"])))
                 item["result"] = stats.as_dict() if hasattr(stats, "as_dict") else {}
             except Exception as exc:
                 item["status"] = "failed"
                 item["error"] = str(exc)[:300]
+                item.update(reason_fields(classify_status("failed", str(exc))))
+                item["needs_approval"] = False
             job["completed"] = index + 1
+        with _ACTIVE_LOCK:
+            for key in claimed_keys or []:
+                _ACTIVE_VIDEO_KEYS.discard(key)
+            if _ACTIVE_JOB_ID == run_id:
+                _ACTIVE_JOB_ID = None
         job["status"] = "done"
     except Exception as exc:
         job["status"] = "failed"
@@ -603,6 +919,9 @@ def _run_enqueue_job(
             with _ACTIVE_LOCK:
                 for key in claimed_keys:
                     _ACTIVE_VIDEO_KEYS.discard(key)
+        with _ACTIVE_LOCK:
+            if _ACTIVE_JOB_ID == run_id:
+                _ACTIVE_JOB_ID = None
 
 
 def _find_rerun_source(
@@ -681,7 +1000,7 @@ def rerun_mask_for_video(
         source = str(source_info["platform"])
     source_video = _find_rerun_source(config, directory, source, video_id)
     if source_video is None:
-        raise ValueError(
+        raise RerunSourceMissingError(
             "Khong con video goc sach (edited_zh.mp4/video raw) de rerun mask; "
             "can re-run tu dau (tai lai video)."
         )
@@ -895,7 +1214,15 @@ def create_app(config: Config, logger: logging.Logger) -> FastAPI:
 
     @app.get("/api/stats")
     def stats() -> JSONResponse:
-        return JSONResponse(video_stats(collect_videos(config)))
+        payload = video_stats(collect_videos(config))
+        cookie_configured = bool(config.douyin_cookie_configured())
+        payload["douyin_cookie_configured"] = cookie_configured
+        payload["douyin_cookie_source"] = (
+            "cookies_file"
+            if config.cookie_for("douyin")
+            else ("cookies_from_browser" if config.browser_for("douyin") else "none")
+        )
+        return JSONResponse(payload)
 
     @app.get("/api/videos/{video_id}")
     def video_detail(video_id: str) -> JSONResponse:
@@ -916,9 +1243,18 @@ def create_app(config: Config, logger: logging.Logger) -> FastAPI:
         directory = _find_video_dir(config, video_id)
         if directory is None:
             raise HTTPException(404, "video not found")
-        path = ensure_thumbnail(directory, directory / "edited.mp4", config.editor.ffmpeg_path)
+        video_file = directory / "edited.mp4"
+        existing_thumb = any(
+            (directory / candidate).is_file()
+            for candidate in ("thumbnail.jpg", "thumbnail.png", "cover.jpg", "thumbnail.webp")
+        )
+        if not video_file.is_file() and not existing_thumb:
+            raise HTTPException(404, "video not found")
+        path = ensure_thumbnail(directory, video_file, config.editor.ffmpeg_path)
         if path is not None and path.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
-            return FileResponse(path)
+            suffix = path.suffix.lower()
+            media_type = "image/jpeg" if suffix in (".jpg", ".jpeg") else f"image/{suffix.lstrip('.')}"
+            return FileResponse(path, media_type=media_type)
         return Response(content=PLACEHOLDER_SVG, media_type="image/svg+xml")
 
     @app.post("/api/parse-input")
@@ -941,6 +1277,13 @@ def create_app(config: Config, logger: logging.Logger) -> FastAPI:
             default_platform=str(payload.get("platform") or "douyin").lower(),
         )
         ids, stt_by_id, max_stt = _existing_video_info(config)
+        state_rows = _state_rows_by_key(config)
+        row_by_id: dict[str, dict[str, Any]] = {}
+        for key in sorted(state_rows):
+            row = state_rows[key]
+            vid = str(row.get("video_id") or "")
+            if vid and (vid not in row_by_id or row.get("platform") == "douyin"):
+                row_by_id[vid] = row
         next_stt = max_stt + 1
         entries: list[dict[str, Any]] = []
         for entry in parsed.entries:
@@ -955,6 +1298,71 @@ def create_app(config: Config, logger: logging.Logger) -> FastAPI:
                 stt_by_id[video_id] = str(next_stt)
                 ids.add(video_id)
                 next_stt += 1
+            row = row_by_id.get(video_id)
+            if row is not None:
+                info = _reason_for_row(row)
+                state_status = str(row.get("status") or "")
+                override = bool(row.get("license_override"))
+                if state_status == "blocked_license":
+                    expected_action = "approve"
+                    expected_label = "Video đã bị license gate — cần approve sau khi kiểm tra"
+                elif info["can_retry_download"]:
+                    expected_action = "retry"
+                    expected_label = "Video bị chặn tải/lỗi — cần Thử lại tải hoặc kiểm tra cookie"
+                elif state_status in ("ready", "uploaded") or state_status.startswith("ready"):
+                    expected_action = "exists"
+                    expected_label = f"Đã có trong hệ thống ({state_status})"
+                elif state_status in (
+                    "discovered",
+                    "downloaded",
+                    "edited",
+                    "processing",
+                    "queued",
+                    "pending",
+                    "new",
+                ) or override:
+                    expected_action = "run"
+                    expected_label = (
+                        "Sẽ chạy lại pipeline (đã approve license)"
+                        if override
+                        else "Sẽ chạy pipeline"
+                    )
+                else:
+                    expected_action = "exists"
+                    expected_label = f"Đã có trong hệ thống ({state_status or 'unknown'})"
+                item.update(
+                    {
+                        "state_status": state_status,
+                        "license_override": override,
+                        "reason_code": info["reason_code"],
+                        "reason_message": info["reason_message"],
+                        "action_hint": info["action_hint"],
+                        "can_approve": info["can_approve"],
+                        "can_retry_download": info["can_retry_download"],
+                        "needs_approval": info["can_approve"],
+                        "expected_action": expected_action,
+                        "expected_label": expected_label,
+                    }
+                )
+            else:
+                item.update(
+                    {
+                        "state_status": "",
+                        "license_override": False,
+                        "reason_code": "",
+                        "reason_message": "",
+                        "action_hint": "run",
+                        "can_approve": False,
+                        "can_retry_download": False,
+                        "needs_approval": False,
+                        "expected_action": "exists" if existing else "run",
+                        "expected_label": (
+                            "Đã có trong danh sách"
+                            if existing
+                            else "Sẽ chạy dry-run"
+                        ),
+                    }
+                )
             entries.append(item)
         warnings = list(parsed.warnings)
         existing_count = sum(1 for item in entries if item.get("already_exists"))
@@ -980,6 +1388,7 @@ def create_app(config: Config, logger: logging.Logger) -> FastAPI:
         if not isinstance(payload, dict):
             payload = {"text": str(payload or "")}
         run_now = bool(payload.get("run", True))
+        retry_requested = bool(payload.get("retry", False))
         entries, invalid, duplicates = _entries_from_payload(payload)
         if not entries:
             raise HTTPException(
@@ -987,7 +1396,6 @@ def create_app(config: Config, logger: logging.Logger) -> FastAPI:
                 "Khong co video hop le de them vao hang doi."
                 + (f" ({len(invalid)} dong khong nhan dien duoc)" if invalid else ""),
             )
-        run_id = uuid.uuid4().hex[:12]
         job_items: list[dict[str, Any]] = []
         seen: set[tuple[str, str]] = set()
         for entry in entries:
@@ -1002,21 +1410,21 @@ def create_app(config: Config, logger: logging.Logger) -> FastAPI:
                 continue
             seen.add(key)
             job_items.append(
-                {
-                    "video_id": video_id,
-                    "url": url,
-                    "platform": platform,
-                    "source": entry.get("source", ""),
-                    "title_hint": entry.get("title_hint", ""),
-                    "status": "queued",
-                    "error": "",
-                }
+                _new_job_item(
+                    video_id,
+                    url,
+                    platform,
+                    str(entry.get("source") or ""),
+                    str(entry.get("title_hint") or ""),
+                )
             )
         if not job_items:
             raise HTTPException(400, "Khong co video hop le de them vao hang doi.")
+
         if not run_now:
             added = 0
             new_items: list[dict[str, Any]] = []
+            all_items: list[dict[str, Any]] = []
             try:
                 with StateDB(config.state.db_path) as state:
                     for item in job_items:
@@ -1026,28 +1434,75 @@ def create_app(config: Config, logger: logging.Logger) -> FastAPI:
                             url=item["url"],
                             title=item.get("title_hint") or "",
                         )
-                        if state.get(candidate.key) is not None:
+                        existing = state.get(candidate.key)
+                        if existing is not None:
                             duplicates += 1
-                            item["status"] = "duplicate"
-                            item["error"] = "Video da co trong hang doi/he thong."
+                            info = _reason_for_row(existing)
+                            item.update(info)
+                            state_status = str(existing.get("status") or "")
+                            item["state_status"] = state_status
+                            item["license_override"] = bool(existing.get("license_override"))
+                            item["needs_approval"] = info["can_approve"]
+                            item["status"] = (
+                                "blocked_license" if info["can_approve"] else (state_status or "duplicate")
+                            )
+                            item["error"] = info["reason_message"] or "Video da co trong hang doi/he thong."
+                            item["expected_action"] = (
+                                "approve" if info["can_approve"] else ("retry" if info["can_retry_download"] else "exists")
+                            )
+                            item["expected_label"] = (
+                                "Video đã bị license gate — cần approve"
+                                if info["can_approve"]
+                                else (
+                                    "Video bị chặn tải — cần Thử lại tải"
+                                    if info["can_retry_download"]
+                                    else "Đã có trong hệ thống"
+                                )
+                            )
+                            all_items.append(item)
                             continue
                         if state.add_candidate(candidate):
                             added += 1
+                            item["state_status"] = "discovered"
+                            item["action_hint"] = "run"
+                            item["expected_action"] = "run"
+                            item["expected_label"] = "Sẽ chạy dry-run"
                             new_items.append(item)
+                            all_items.append(item)
             except Exception as exc:
                 raise HTTPException(500, "Khong ghi duoc hang doi.") from exc
+            needs_approval = sum(1 for item in all_items if item.get("needs_approval"))
             if added == 0:
-                raise HTTPException(
-                    409, "Tat ca video da co trong hang doi/he thong."
-                )
-            job_items = new_items
+                if any(
+                    item.get("needs_approval") or item.get("can_retry_download")
+                    for item in all_items
+                ):
+                    deferred_items = [
+                        item for item in all_items if item not in new_items
+                    ]
+                    return JSONResponse(
+                        {
+                            "run_id": None,
+                            "status": "needs_approval" if needs_approval else "needs_action",
+                            "total": len(all_items),
+                            "added": 0,
+                            "items": all_items,
+                            "invalid": invalid,
+                            "duplicates": duplicates,
+                            "needs_approval": needs_approval,
+                            "deferred": deferred_items,
+                        }
+                    )
+                raise HTTPException(409, "Tat ca video da co trong hang doi/he thong.")
+            deferred_items = [item for item in all_items if item not in new_items]
+            run_id = uuid.uuid4().hex[:12]
             JOBS[run_id] = {
                 "run_id": run_id,
                 "status": "added",
-                "total": len(job_items),
+                "total": len(new_items),
                 "completed": 0,
                 "current": "",
-                "items": job_items,
+                "items": new_items,
                 "duplicates": duplicates,
                 "invalid": invalid,
                 "created_at": iso(),
@@ -1058,62 +1513,293 @@ def create_app(config: Config, logger: logging.Logger) -> FastAPI:
                 {
                     "run_id": run_id,
                     "status": "added",
-                    "total": len(job_items),
+                    "total": len(new_items),
                     "added": added,
-                    "items": job_items,
+                    "queued": len(new_items),
+                    "items": new_items,
+                    "deferred": deferred_items,
+                    "needs_approval": needs_approval,
                     "invalid": invalid,
                     "duplicates": duplicates,
                 }
             )
-        claimed_keys: list[str] = []
+
+        state_rows = _state_rows_by_key(config)
         runnable: list[dict[str, Any]] = []
-        with _ACTIVE_LOCK:
-            for item in job_items:
-                key = _video_key(item)
-                if key in _ACTIVE_VIDEO_KEYS:
-                    duplicates += 1
-                    item["status"] = "duplicate"
-                    item["error"] = "Video dang duoc xu ly trong job khac."
-                    continue
-                _ACTIVE_VIDEO_KEYS.add(key)
-                claimed_keys.append(key)
+        deferred: list[dict[str, Any]] = []
+        retry_keys: list[str] = []
+        for item in job_items:
+            key = _video_key(item)
+            row = state_rows.get(key)
+            if row is None:
+                item.update(
+                    {
+                        "status": "queued",
+                        "error": "",
+                        "needs_approval": False,
+                        "can_approve": False,
+                        "can_retry_download": False,
+                        "action_hint": "run",
+                        "reason_code": "",
+                        "reason_message": "",
+                        "state_status": "",
+                        "expected_action": "run",
+                        "expected_label": "Sẽ chạy dry-run",
+                    }
+                )
                 runnable.append(item)
-        if not runnable:
-            raise HTTPException(409, "Video dang duoc xu ly trong job khac.")
-        job_items = runnable
-        JOBS[run_id] = {
-            "run_id": run_id,
-            "status": "queued",
-            "total": len(job_items),
-            "completed": 0,
-            "current": "",
-            "items": job_items,
-            "duplicates": duplicates,
-            "invalid": invalid,
-            "created_at": iso(),
-            "detail": "",
-        }
-        try:
-            thread = threading.Thread(
-                target=_run_enqueue_job,
-                args=(config, logger, run_id, job_items, claimed_keys),
-                daemon=True,
+                continue
+            info = _reason_for_row(row)
+            state_status = str(row.get("status") or "")
+            item.update(info)
+            item["needs_approval"] = info["can_approve"]
+            item["state_status"] = state_status
+            item["license_override"] = bool(row.get("license_override"))
+            if state_status == STATUS_BLOCKED_LICENSE:
+                item["status"] = "blocked_license"
+                item["error"] = info["reason_message"] or "Video dang bi license gate chan."
+                item["expected_action"] = "approve"
+                item["expected_label"] = "Video đã bị license gate — cần approve sau khi kiểm tra"
+                deferred.append(item)
+                continue
+            if (
+                state_status in BLOCKED_STATUSES or state_status == STATUS_FAILED
+            ) and info["can_retry_download"]:
+                if retry_requested:
+                    item.update(
+                        {
+                            "status": "queued",
+                            "error": "",
+                            "needs_approval": False,
+                            "expected_action": "retry",
+                            "expected_label": "Thử lại tải",
+                            "retried": True,
+                        }
+                    )
+                    runnable.append(item)
+                    retry_keys.append(key)
+                    continue
+                item["status"] = state_status or STATUS_FAILED
+                item["error"] = info["reason_message"] or "Video bi chan tai."
+                item["expected_action"] = "retry"
+                item["expected_label"] = "Cần Thử lại tải hoặc kiểm tra cookie"
+                deferred.append(item)
+                continue
+            if state_status in ("ready", "uploaded") or state_status.startswith("ready"):
+                item["status"] = state_status
+                item["error"] = ""
+                item["action_hint"] = ""
+                item["expected_action"] = "exists"
+                item["expected_label"] = f"Đã có trong hệ thống ({state_status})"
+                deferred.append(item)
+                continue
+            item["status"] = "queued"
+            item["error"] = ""
+            item["expected_action"] = "run"
+            item["expected_label"] = (
+                "Sẽ chạy lại pipeline (đã approve license)"
+                if item.get("license_override")
+                else "Sẽ chạy pipeline"
             )
-            thread.start()
-        except Exception:
-            with _ACTIVE_LOCK:
-                for key in claimed_keys:
-                    _ACTIVE_VIDEO_KEYS.discard(key)
-            JOBS.pop(run_id, None)
-            raise
+            runnable.append(item)
+
+        if not runnable:
+            needs_approval = sum(1 for item in deferred if item.get("needs_approval"))
+            needs_action = any(item.get("can_retry_download") for item in deferred)
+            if needs_approval:
+                response_status = "needs_approval"
+            elif needs_action:
+                response_status = "needs_action"
+            elif deferred and all(item.get("expected_action") == "exists" for item in deferred):
+                response_status = "exists"
+            else:
+                response_status = "needs_action"
+            return JSONResponse(
+                {
+                    "run_id": None,
+                    "status": response_status,
+                    "total": len(job_items),
+                    "queued": 0,
+                    "items": job_items,
+                    "deferred": deferred,
+                    "needs_approval": needs_approval,
+                    "invalid": invalid,
+                    "duplicates": duplicates,
+                }
+            )
+
+        def _reset_retry_keys(claimed: list[dict[str, Any]]) -> None:
+            claimed_keys = {_video_key(entry) for entry in claimed}
+            keys = [key for key in retry_keys if key in claimed_keys]
+            if not keys:
+                return
+            with StateDB(config.state.db_path) as state:
+                for key in keys:
+                    state.reset(key)
+                    state.audit(key, "retry_download", "via enqueue retry=true")
+
+        run_id, queued_items, dup_total = _start_background_job(
+            config,
+            logger,
+            runnable,
+            duplicates=duplicates,
+            invalid=invalid,
+            on_claimed=_reset_retry_keys,
+        )
+        needs_approval = sum(1 for item in job_items if item.get("needs_approval"))
         return JSONResponse(
             {
                 "run_id": run_id,
                 "status": "queued",
                 "total": len(job_items),
+                "queued": len(queued_items),
                 "items": job_items,
+                "deferred": deferred,
+                "needs_approval": needs_approval,
                 "invalid": invalid,
-                "duplicates": duplicates,
+                "duplicates": dup_total,
+            }
+        )
+
+    @app.post("/api/videos/{video_id}/approve")
+    async def approve_video(video_id: str, request: Request) -> JSONResponse:
+        payload = await _read_optional_json(request)
+        if payload.get("confirm") is not True:
+            raise HTTPException(
+                400,
+                "Can gui confirm=true de xac nhan quyen su dung/tai ban truoc khi approve.",
+            )
+        key, row = _find_state_row(config, video_id)
+        if row is None or key is None:
+            raise HTTPException(404, "video not found")
+        current_status = str(row.get("status") or "")
+        if current_status != STATUS_BLOCKED_LICENSE:
+            raise HTTPException(
+                409,
+                f"Chi approve video dang blocked_license (hien tai: {current_status or 'unknown'}).",
+            )
+        run_after = bool(payload.get("run_after", False))
+        note = str(payload.get("note") or "").strip()[:500]
+        if run_after:
+            with _ACTIVE_LOCK:
+                if _ACTIVE_JOB_ID is not None:
+                    raise HTTPException(
+                        409,
+                        "Dang co batch job khac chay. Vui long cho job do hoan tat.",
+                    )
+        with StateDB(config.state.db_path) as state:
+            if not state.approve(key, note=note):
+                raise HTTPException(404, "video not found")
+            updated = state.get(key) or {}
+        result: dict[str, Any] = {
+            "id": video_id,
+            "video_id": video_id,
+            "approved": True,
+            "license_override": True,
+            "state_status": str(updated.get("status") or ""),
+            "run_id": None,
+            "status": "ready",
+            "items": [],
+        }
+        url = str(row.get("source_url") or f"https://www.douyin.com/video/{video_id}")
+        platform = str(row.get("platform") or "douyin")
+        title = str(row.get("title") or "")
+        if run_after:
+            item = _new_job_item(video_id, url, platform, "approve", title)
+            item.update(
+                {
+                    "state_status": str(updated.get("status") or "discovered"),
+                    "license_override": True,
+                    "action_hint": "run",
+                    "expected_action": "run",
+                    "expected_label": "Sẽ chạy lại pipeline (đã approve license)",
+                }
+            )
+            run_id, queued_items, _ = _start_background_job(
+                config, logger, [item]
+            )
+            result.update(
+                {
+                    "status": "queued",
+                    "run_id": run_id,
+                    "total": len(queued_items),
+                    "items": [dict(entry) for entry in queued_items],
+                }
+            )
+        else:
+            item = _new_job_item(video_id, url, platform, "approve", title)
+            item.update(
+                {
+                    "status": str(updated.get("status") or "discovered"),
+                    "state_status": str(updated.get("status") or "discovered"),
+                    "license_override": True,
+                    "action_hint": "run",
+                    "expected_action": "run",
+                    "expected_label": "Sẵn sàng chạy batch",
+                }
+            )
+            result["items"] = [dict(item)]
+            result["total"] = 1
+        return JSONResponse(result)
+
+    @app.post("/api/videos/{video_id}/retry")
+    async def retry_video(video_id: str, request: Request) -> JSONResponse:
+        payload = await _read_optional_json(request)
+        force = bool(payload.get("force", True))
+        key, row = _find_state_row(config, video_id)
+        if row is None or key is None:
+            raise HTTPException(404, "video not found")
+        current_status = str(row.get("status") or "")
+        if current_status == STATUS_BLOCKED_LICENSE:
+            raise HTTPException(
+                409,
+                "Video dang blocked_license; hay dung Approve & Chạy tiếp (/approve).",
+            )
+        if current_status not in BLOCKED_STATUSES and current_status != STATUS_FAILED:
+            raise HTTPException(
+                409,
+                f"Chi retry video bi chan tai hoac failed (hien tai: {current_status or 'unknown'}).",
+            )
+        next_retry = str(row.get("next_retry_at") or "")
+        if not force and next_retry and next_retry > iso(utc_now()):
+            raise HTTPException(
+                409,
+                f"Video dang cho backoff den {next_retry}; gui force=true de thu lai ngay.",
+            )
+        with _ACTIVE_LOCK:
+            if _ACTIVE_JOB_ID is not None:
+                raise HTTPException(
+                    409,
+                    "Dang co batch job khac chay. Vui long cho job do hoan tat.",
+                )
+        with StateDB(config.state.db_path) as state:
+            state.reset(key)
+            state.audit(key, "retry_download", "manual retry via dashboard")
+            updated = state.get(key) or {}
+        url = str(row.get("source_url") or f"https://www.douyin.com/video/{video_id}")
+        platform = str(row.get("platform") or "douyin")
+        title = str(row.get("title") or "")
+        item = _new_job_item(video_id, url, platform, "retry", title)
+        item.update(
+            {
+                "state_status": str(updated.get("status") or "discovered"),
+                "license_override": bool(row.get("license_override")),
+                "action_hint": "run",
+                "expected_action": "retry",
+                "expected_label": "Thử lại tải",
+            }
+        )
+        run_id, queued_items, _ = _start_background_job(config, logger, [item])
+        return JSONResponse(
+            {
+                "id": video_id,
+                "video_id": video_id,
+                "status": "queued",
+                "reset": True,
+                "state_status": str(updated.get("status") or "discovered"),
+                "run_id": run_id,
+                "total": len(queued_items),
+                "items": [dict(entry) for entry in queued_items],
             }
         )
 
@@ -1216,6 +1902,8 @@ def create_app(config: Config, logger: logging.Logger) -> FastAPI:
                 )
             except LookupError as exc:
                 raise HTTPException(404, str(exc)) from exc
+            except RerunSourceMissingError as exc:
+                raise HTTPException(400, str(exc)) from exc
             except ValueError as exc:
                 raise HTTPException(409, str(exc)) from exc
             except HTTPException:

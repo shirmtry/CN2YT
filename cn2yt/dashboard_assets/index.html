@@ -1,0 +1,283 @@
+<!doctype html>
+<html lang="vi" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<link rel="icon" href="data:,">
+<title>cn2yt — Douyin → YouTube Pipeline</title>
+<script>
+(function () {
+  try {
+    var saved = localStorage.getItem('cn2yt-theme');
+    if (saved === 'light' || saved === 'dark') {
+      document.documentElement.setAttribute('data-theme', saved);
+    }
+  } catch (e) {}
+})();
+</script>
+<!--__STYLE__-->
+</head>
+<body>
+<header class="app-header">
+  <div class="header-inner">
+    <div class="brand">
+      <div class="brand-logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="6 4 20 12 6 20 6 4"></polygon><line x1="2" y1="4" x2="2" y2="20"></line></svg>
+      </div>
+      <div>
+        <div class="brand-title">cn2yt</div>
+        <div class="brand-sub">Douyin → YouTube Pipeline</div>
+      </div>
+    </div>
+    <div class="header-stats" id="stats" aria-label="Thống kê video">
+      <span class="stat-pill total"><span class="stat-dot"></span>Tổng <b id="stat-total">–</b></span>
+      <span class="stat-pill ready"><span class="stat-dot"></span>Ready <b id="stat-ready">–</b></span>
+      <span class="stat-pill partial"><span class="stat-dot"></span>Partial <b id="stat-partial">–</b></span>
+      <span class="stat-pill processing"><span class="stat-dot"></span>Processing <b id="stat-processing">–</b></span>
+      <span class="stat-pill blocked-failed"><span class="stat-dot"></span>Blocked/Failed <b id="stat-blocked-failed">–</b></span>
+    </div>
+    <div class="header-actions">
+      <span class="server-status" id="serverStatus" title="Trạng thái kết nối API">
+        <span class="server-dot"></span><span id="serverText">Online</span>
+      </span>
+      <button class="icon-btn" id="refreshBtn" title="Tải lại danh sách" aria-label="Tải lại">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
+      </button>
+      <button class="icon-btn" id="themeBtn" title="Chuyển Dark/Light" aria-label="Đổi giao diện">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path></svg>
+      </button>
+    </div>
+  </div>
+</header>
+
+<main class="container">
+  <section class="panel enqueue-card" id="enqueueCard" aria-labelledby="enqueueTitle">
+    <div class="enqueue-head">
+      <div class="enqueue-title-row">
+        <div>
+          <h2 id="enqueueTitle">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+            Thêm video
+          </h2>
+          <p class="enqueue-sub">Dán link Douyin, modal_id, ID thuần hoặc kéo thả file .txt để phân tích và đưa vào hàng đợi.</p>
+        </div>
+        <div class="quick-url">
+          <input class="input" id="quickUrl" type="text" autocomplete="off" spellcheck="false" placeholder="Dán nhanh 1 link Douyin / modal_id / ID..." aria-label="URL nhanh">
+          <button class="btn primary" id="quickRunBtn" type="button">
+            <svg class="icon" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"></path></svg>
+            Chạy URL
+          </button>
+        </div>
+      </div>
+    </div>
+    <div class="enqueue-grid">
+      <div class="enqueue-left">
+        <div class="dropzone" id="dropzone">
+          <textarea id="pasteInput" maxlength="200000" spellcheck="false" placeholder="Dán URL, modal_id, ID thuần hoặc kéo thả file .txt vào đây...&#10;&#10;Ví dụ:&#10;https://www.douyin.com/jingxuan?modal_id=7686439532220255488&#10;7716634663485757689&#9;士兵突击|...&#9;0s&#9;blocked_license"></textarea>
+          <div class="drop-overlay">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>
+            Thả file .txt để nhập nội dung
+          </div>
+        </div>
+        <input type="file" id="fileInput" accept=".txt,.csv,.log,text/plain" hidden>
+        <div class="enqueue-actions">
+          <button class="btn ghost" id="chooseFileBtn" type="button">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>
+            Chọn file .txt
+          </button>
+          <button class="btn" id="parseBtn" type="button">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+            Phân tích
+          </button>
+          <button class="btn primary-soft" id="enqueueRunBtn" type="button">
+            <svg class="icon" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"></path></svg>
+            Thêm &amp; Chạy
+          </button>
+          <button class="btn ghost" id="enqueueOnlyBtn" type="button">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+            Thêm không chạy
+          </button>
+          <span class="char-count" id="pasteCount">0 ký tự</span>
+        </div>
+      </div>
+      <div class="preview-panel" id="parsePreview" aria-live="polite">
+        <div class="preview-head">
+          <span id="previewSummary">Preview kết quả parse</span>
+          <span class="preview-dup" id="previewDup"></span>
+        </div>
+        <div class="preview-empty" id="previewEmpty">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="8" y1="13" x2="16" y2="13"></line><line x1="8" y1="17" x2="13" y2="17"></line></svg>
+          <span>Bấm <b>Phân tích</b> để xem trước các video ID hợp lệ, nguồn phát hiện và dòng không nhận diện được.</span>
+        </div>
+        <div class="preview-list" id="previewList" hidden></div>
+        <div class="preview-invalid" id="previewInvalid" hidden></div>
+      </div>
+    </div>
+  </section>
+
+  <div class="progress-panel" id="progressPanel" role="status" aria-live="polite">
+    <div class="progress-head">
+      <div class="progress-heading">
+        <span>Batch <b id="progressTitle">—</b></span>
+        <span class="muted" id="progressText">đang chuẩn bị...</span>
+      </div>
+      <span class="progress-pct" id="progressPct">0%</span>
+    </div>
+    <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
+    <div class="progress-items" id="progressItems"></div>
+    <div class="progress-summary" id="progressSummary" hidden></div>
+  </div>
+
+  <div class="error-banner" id="errorBanner" hidden>
+    <span class="error-text">
+      <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>
+      <span id="errorText">Không tải được dữ liệu.</span>
+    </span>
+    <button class="btn small" id="retryBtn" type="button">Thử lại</button>
+  </div>
+
+  <section class="list-section" aria-label="Danh sách video">
+    <div class="toolbar">
+      <div class="filter-tabs" id="statusFilter" role="tablist" aria-label="Lọc theo trạng thái">
+        <button class="seg-btn active" data-status="all" type="button">Tất cả</button>
+        <button class="seg-btn" data-status="ready" type="button">Ready</button>
+        <button class="seg-btn" data-status="partial" type="button">Partial</button>
+        <button class="seg-btn" data-status="processing" type="button">Đang xử lý</button>
+        <button class="seg-btn" data-status="blocked_failed" type="button">Blocked/Failed</button>
+      </div>
+      <div class="search-box">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
+        <input id="searchInput" type="search" placeholder="Tìm theo tiêu đề, video ID, ghi chú..." aria-label="Tìm kiếm video">
+      </div>
+      <select class="select-control" id="sortSelect" aria-label="Sắp xếp">
+        <option value="stt">STT tăng dần</option>
+        <option value="stt_desc">STT giảm dần</option>
+        <option value="time">Mới cập nhật</option>
+        <option value="title">Tiêu đề A→Z</option>
+        <option value="duration">Thời lượng</option>
+      </select>
+      <div class="view-toggle" id="viewToggle" role="group" aria-label="Kiểu hiển thị">
+        <button class="view-btn active" data-view="table" type="button" title="Xem bảng" aria-label="Xem bảng">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"></rect><line x1="3" y1="10" x2="21" y2="10"></line><line x1="9" y1="4" x2="9" y2="20"></line></svg>
+        </button>
+        <button class="view-btn" data-view="grid" type="button" title="Xem lưới" aria-label="Xem lưới">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"></rect><rect x="14" y="3" width="7" height="7" rx="1.5"></rect><rect x="3" y="14" width="7" height="7" rx="1.5"></rect><rect x="14" y="14" width="7" height="7" rx="1.5"></rect></svg>
+        </button>
+      </div>
+    </div>
+    <div class="results-bar">
+      <span id="resultInfo">Đang tải...</span>
+      <span id="runInfo"></span>
+    </div>
+    <div id="videosContainer">
+      <div id="tableView" class="table-wrap">
+        <table class="video-table">
+          <thead>
+            <tr>
+              <th class="col-thumb">Video</th>
+              <th>Thông tin</th>
+              <th class="col-duration">Thời lượng</th>
+              <th class="col-status">Trạng thái</th>
+              <th>Ghi chú</th>
+              <th class="col-actions">Hành động</th>
+            </tr>
+          </thead>
+          <tbody id="videoTableBody"></tbody>
+        </table>
+      </div>
+      <div id="gridView" class="video-grid" hidden></div>
+    </div>
+  </section>
+</main>
+
+<div class="modal-backdrop" id="playerModal" role="dialog" aria-modal="true" aria-labelledby="playerTitle">
+  <div class="modal">
+    <div class="modal-head">
+      <div class="modal-title-wrap">
+        <h3 id="playerTitle">Video</h3>
+        <div class="modal-sub" id="playerSub"></div>
+      </div>
+      <div class="modal-head-actions">
+        <button class="btn tiny" id="playerPrevBtn" type="button" title="Video trước">Trước</button>
+        <button class="btn tiny" id="playerNextBtn" type="button" title="Video sau">Sau</button>
+        <button class="icon-btn small" data-close="playerModal" type="button" title="Đóng" aria-label="Đóng">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+    </div>
+    <div class="modal-body">
+      <div class="player-layout">
+        <div class="video-col">
+          <div class="video-shell"><video id="playerVideo" controls playsinline preload="metadata"></video></div>
+          <div class="player-under" id="playerUnder"></div>
+        </div>
+        <aside class="meta-panel" id="playerMeta"></aside>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="detailModal" role="dialog" aria-modal="true" aria-labelledby="detailTitle">
+  <div class="modal narrow">
+    <div class="modal-head">
+      <div class="modal-title-wrap">
+        <h3 id="detailTitle">Chi tiết video</h3>
+        <div class="modal-sub" id="detailSub"></div>
+      </div>
+      <div class="modal-head-actions">
+        <button class="icon-btn small" data-close="detailModal" type="button" title="Đóng" aria-label="Đóng">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+    </div>
+    <div class="modal-body" id="detailBody"></div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="approveModal" role="dialog" aria-modal="true" aria-labelledby="approveTitle">
+  <div class="modal narrow approve-modal">
+    <div class="modal-head">
+      <div class="modal-title-wrap">
+        <h3 id="approveTitle">Xác nhận quyền sử dụng video</h3>
+        <div class="modal-sub" id="approveSub"></div>
+      </div>
+      <div class="modal-head-actions">
+        <button class="icon-btn small" data-close="approveModal" type="button" title="Đóng" aria-label="Đóng">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+    </div>
+    <div class="modal-body">
+      <div class="approve-video-box" id="approveVideoInfo"></div>
+      <div class="approve-warning">
+        <div class="approve-warning-title">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>
+          Cảnh báo bản quyền &amp; Reused Content
+        </div>
+        <ul>
+          <li>Chỉ approve nếu bạn sở hữu hoặc có quyền tái bản đối với video này.</li>
+          <li>YouTube áp dụng chính sách Reused Content: dịch, chỉnh sửa, đổi tốc độ hay che phụ đề <b>không tự động miễn trừ bản quyền</b>; video có thể bị từ chối kiếm tiền hoặc bị gỡ.</li>
+          <li>Approve chỉ bỏ qua license gate của cn2yt, không thay đổi quyền hợp pháp của bạn đối với nội dung.</li>
+        </ul>
+      </div>
+      <label class="approve-check" for="approveConfirmCheck">
+        <input type="checkbox" id="approveConfirmCheck">
+        <span>Tôi đã tự xác minh quyền sử dụng/tái bản cho video này.</span>
+      </label>
+      <label class="approve-note-label" for="approveNoteInput">Ghi chú xác minh (tùy chọn)</label>
+      <input class="input" id="approveNoteInput" type="text" maxlength="500" placeholder="Ví dụ: video của kênh tôi / đã được tác giả cho phép...">
+      <div class="modal-actions approve-actions">
+        <button class="btn" type="button" data-close="approveModal">Hủy</button>
+        <button class="btn primary" id="approveConfirmBtn" type="button" disabled>Approve &amp; Chạy ngay</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="reason-popover" id="reasonPopover" hidden role="dialog" aria-label="Chi tiết trạng thái"></div>
+
+<div class="toast-container" id="toast" aria-live="polite" aria-atomic="false"></div>
+<!--__SCRIPTS__-->
+</body>
+</html>

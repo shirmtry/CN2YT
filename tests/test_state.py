@@ -125,3 +125,42 @@ def test_retry_failed_requeues(tmp_path: Path) -> None:
         assert row is not None
         assert row["status"] == STATUS_DISCOVERED
         assert row["attempts"] == 0
+
+
+
+def test_block_and_fail_persist_status_info(tmp_path: Path) -> None:
+    with StateDB(tmp_path / "state.sqlite3") as state:
+        candidate = make_candidate()
+        state.add_candidate(candidate)
+        state.block(
+            candidate.key,
+            "blocked_douyin_all_strategies_failed",
+            "yt-dlp: Failed to decrypt with DPAPI | avd: datacenter_ip_walled",
+            category="douyin",
+        )
+        row = state.get(candidate.key)
+        assert row is not None
+        info = row["meta"]["status_info"]
+        assert info["reason_code"] == "blocked_datacenter_ip"
+        assert info["action_hint"] == "configure_cookie"
+        assert info["can_retry_download"] is True
+        assert info["can_approve"] is False
+
+        # Approve license khong duoc xoa trang thai blocked tai Douyin.
+        assert state.approve(candidate.key)
+        row = state.get(candidate.key)
+        assert row is not None
+        assert row["status"] == "blocked_douyin_all_strategies_failed"
+        assert row["license_override"] is True
+        assert row["meta"]["status_info"]["reason_code"] == "blocked_datacenter_ip"
+
+        assert state.reset(candidate.key)
+        row = state.get(candidate.key)
+        assert row is not None
+        assert row["status"] == STATUS_DISCOVERED
+        assert "status_info" not in (row.get("meta") or {})
+
+        failed = state.fail(candidate.key, "download boom", retryable=False)
+        assert failed is not None
+        assert failed["meta"]["status_info"]["reason_code"] == "failed"
+        assert failed["meta"]["status_info"]["can_retry_download"] is True
