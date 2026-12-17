@@ -40,6 +40,7 @@ CN2YT is distributed with bundled third-party software. This file summarizes the
 | idna | bundled with Requests | BSD-3-Clause | https://github.com/kjd/idna |
 | click | bundled with Uvicorn | BSD-3-Clause | https://github.com/pallets/click |
 | h11 | bundled with Uvicorn | MIT | https://github.com/python-hyper/h11 |
+| httpx | 0.29.0 (test dependency; bundled only if imported) | BSD-3-Clause | https://github.com/encode/httpx |
 | annotated-types | bundled with Pydantic | MIT | https://github.com/annotated-types/annotated-types |
 | pydantic-core | bundled with Pydantic | MIT | https://github.com/pydantic/pydantic-core |
 | typing-extensions | bundled with Pydantic | PSF-2.0 | https://github.com/python/typing_extensions |

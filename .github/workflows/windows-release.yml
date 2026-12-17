@@ -50,9 +50,10 @@ jobs:
           node --check cn2yt/dashboard_assets/app.js
           node --check cn2yt/dashboard_assets/app_actions.js
 
-      - name: Run START.bat regression tests
+      - name: Prepare test environment and run START.bat regression tests
         shell: pwsh
         run: |
+          if (-not (Test-Path config\config.yaml)) { Copy-Item config\config.example.yaml config\config.yaml }
           python -m venv .venv --without-pip
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test_start_bat.ps1
 
@@ -76,19 +77,20 @@ jobs:
             Write-Host "Checksum OK: $name"
           }
 
+      - name: Stage flat release artifact bundle
+        shell: pwsh
+        run: |
+          if (Test-Path dist\release) { Remove-Item -Recurse -Force dist\release }
+          New-Item -ItemType Directory -Path dist\release | Out-Null
+          Copy-Item dist\CN2YT.exe, dist\CN2YT-Windows-x64-Portable.zip, dist\SHA256SUMS.txt, dist\CN2YT-smoke-report.json, CN2YT-Quick-Start-Windows.md, THIRD_PARTY_NOTICES.md -Destination dist\release
+
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: windows-release-assets
           if-no-files-found: error
           retention-days: 7
-          path: |
-            dist/CN2YT.exe
-            dist/CN2YT-Windows-x64-Portable.zip
-            dist/SHA256SUMS.txt
-            dist/CN2YT-smoke-report.json
-            CN2YT-Quick-Start-Windows.md
-            THIRD_PARTY_NOTICES.md
+          path: dist/release/
 
   release:
     name: Publish or verify GitHub Release
