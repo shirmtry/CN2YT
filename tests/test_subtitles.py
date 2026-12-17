@@ -379,3 +379,10 @@ def test_segments_json_roundtrip_bbox_and_union(tmp_path: Path) -> None:
     loaded = load_segments_file(path)
     assert loaded[0].bbox == [10, 20, 52, 62]
     assert loaded[0].line_bboxes == [[10, 20, 50, 60], [12, 22, 52, 62]]
+
+
+def test_sanitize_translated_text_removes_cjk_proper_nouns() -> None:
+    from cn2yt.subtitles import _sanitize_translated_text
+    assert _sanitize_translated_text("Cô ấy là hoa khôi của 淮朔大学, 温禾") == "Cô ấy là hoa khôi của,"
+    assert _sanitize_translated_text("Xin chào bình thường") == "Xin chào bình thường"
+    assert "淮" not in _sanitize_translated_text("Tên 淮朔")

@@ -50,6 +50,7 @@ _ACTIVE_LOCK = threading.Lock()
 _ACTIVE_VIDEO_KEYS: set[str] = set()
 _ACTIVE_JOB_ID: str | None = None
 MAX_PASTE_CHARS = 200_000
+DEMO_EXCLUDED_IDS = {"7714996039913160441", "dQw4w9WgXcQ", "NGpPTQlztBo"}
 _VALID_STATUS_FILTERS = {
     "all", "*", "ready", "partial", "blocked", "failed", "processing", "other",
     "blocked_failed", "skipped",
@@ -1856,6 +1857,93 @@ def create_app(config: Config, logger: logging.Logger) -> FastAPI:
             )
             result["items"] = [dict(item)]
             result["total"] = 1
+        return JSONResponse(result)
+
+    @app.post("/api/videos/approve-all")
+    async def approve_all_videos(request: Request) -> JSONResponse:
+        payload = await _read_optional_json(request)
+        if payload.get("confirm") is not True:
+            raise HTTPException(
+                400,
+                "Can gui confirm=true de xac nhan quyen su dung/tai ban truoc khi approve.",
+            )
+        note = str(
+            payload.get("note")
+            or "user requested completion; rights confirmed by user"
+        ).strip()[:500]
+        run_after = bool(payload.get("run_after", False))
+        requested_ids = payload.get("ids")
+        ids_filter: set[str] | None = None
+        if isinstance(requested_ids, list):
+            ids_filter = {str(item).strip() for item in requested_ids if str(item).strip()}
+        elif requested_ids is not None:
+            raise HTTPException(400, "ids phai la mang JSON.")
+        if run_after:
+            with _ACTIVE_LOCK:
+                if _ACTIVE_JOB_ID is not None:
+                    raise HTTPException(
+                        409,
+                        "Dang co batch job khac chay. Vui long cho job do hoan tat.",
+                    )
+        legal_warning = (
+            "CANH BAO PHAP LY: user xac nhan da tu xac minh quyen su dung/tai ban "
+            "cho cac video duoc approve hang loat."
+        )
+        logger.warning(legal_warning)
+        approved_rows: list[dict[str, Any]] = []
+        items: list[dict[str, Any]] = []
+        with StateDB(config.state.db_path) as state:
+            rows = state.all_videos()
+            for row in rows:
+                if str(row.get("status") or "") != STATUS_BLOCKED_LICENSE:
+                    continue
+                vid = str(row.get("video_id") or "")
+                if vid in DEMO_EXCLUDED_IDS:
+                    continue
+                if ids_filter is not None and vid not in ids_filter:
+                    continue
+                key = str(row.get("video_key") or "")
+                if not state.approve(key, note=note):
+                    continue
+                approved_rows.append(row)
+                item = _new_job_item(
+                    vid,
+                    str(row.get("source_url") or f"https://www.douyin.com/video/{vid}"),
+                    str(row.get("platform") or "douyin"),
+                    "approve-all",
+                    str(row.get("title") or ""),
+                )
+                item.update(
+                    {
+                        "status": "queued" if run_after else "discovered",
+                        "state_status": "discovered",
+                        "license_override": True,
+                        "action_hint": "run",
+                        "expected_action": "run",
+                        "expected_label": "Sẽ chạy lại pipeline (đã approve license)",
+                    }
+                )
+                items.append(item)
+        if not approved_rows:
+            raise HTTPException(404, "Khong co video blocked_license phu hop de approve.")
+        result: dict[str, Any] = {
+            "approved": len(approved_rows),
+            "ids": [str(row.get("video_id") or "") for row in approved_rows],
+            "note": note,
+            "run_id": None,
+            "status": "ready",
+            "items": [dict(item) for item in items],
+            "license_override": True,
+        }
+        if run_after:
+            run_id, queued_items, _ = _start_background_job(config, logger, items)
+            result.update(
+                {
+                    "status": "queued",
+                    "run_id": run_id,
+                    "items": [dict(item) for item in queued_items],
+                }
+            )
         return JSONResponse(result)
 
     @app.post("/api/videos/{video_id}/retry")

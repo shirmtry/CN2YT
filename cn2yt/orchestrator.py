@@ -1056,7 +1056,7 @@ class Pipeline:
         existing = meta.get("dubbing")
         if (
             isinstance(existing, dict)
-            and existing.get("status") in ("ok", "partial")
+            and existing.get("status") == "ok"
             and meta.get("dubbed_path")
             and Path(str(meta["dubbed_path"])).is_file()
         ):
@@ -1166,12 +1166,13 @@ class Pipeline:
         meta["dubbing"] = report.as_dict()
         if report.output:
             meta["dubbed_path"] = report.output
-        if report.status == "failed":
+        if report.status in ("failed", "partial"):
             self.state.update(candidate.key, meta=meta)
             raise DubbingError(
-                "Long tieng that bai: khong tao duoc audio hoac tat ca phrase loi."
+                "Long tieng chua hoan tat (status=%s, failed=%s); se thu lai tu cache."
+                % (report.status, len(report.failed_phrases))
             )
-        if report.status in ("ok", "partial") and report.output:
+        if report.status == "ok" and report.output:
             self.state.update(
                 candidate.key,
                 status=STATUS_EDITED,

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from pathlib import Path
+
 import json
 import logging
 import random
@@ -434,8 +436,8 @@ class Localizer:
 
     def _tokenrouter_translate_text(self, text: str, target_language: str) -> str:
         system = (
-            f"You are a translator. Translate to {target_language}. Keep brand names and proper nouns. "
-            "Return only the translation, no explanation."
+            f"You are a translator. Translate to {target_language}. Keep brand names; transliterate proper nouns into Latin script. "
+            "Never leave Chinese characters in the translation. Return only the translation, no explanation."
         )
         return self.tokenrouter.chat(
             system,
@@ -482,18 +484,65 @@ class Localizer:
         self,
         lines: list[str],
         target_language: str | None = None,
+        *,
+        cache_dir: Path | None = None,
     ) -> list[TextTranslation]:
         target = target_language or self.cfg.target_language
-        results: list[TextTranslation] = []
-        for batch in self._make_batches(lines):
+        cache_path = Path(cache_dir) / "translation_cache.json" if cache_dir else None
+        cache: dict[str, str] = {}
+        if cache_path is not None and cache_path.is_file():
+            try:
+                loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    cache = {str(k): str(v) for k, v in loaded.items() if isinstance(v, str)}
+            except (OSError, ValueError):
+                cache = {}
+        results: list[TextTranslation | None] = [None] * len(lines)
+        missing_indices: list[int] = []
+        missing_lines: list[str] = []
+        for idx, line in enumerate(lines):
+            key = f"{target}\0{line}"
+            if cache_path is not None and line.strip() and key in cache:
+                results[idx] = TextTranslation(cache[key], "cache", "ok", target, [])
+            else:
+                missing_indices.append(idx)
+                missing_lines.append(line)
+        if not missing_lines:
+            self.log.info("Dung translation cache: %s/%s cau.", len(lines), len(lines))
+            return [item or TextTranslation("", "none", "ok", target, []) for item in results]
+
+        batches = self._make_batches(missing_lines)
+        total_batches = len(batches)
+        cursor = 0
+
+        def save_cache() -> None:
+            if cache_path is None:
+                return
+            try:
+                cache_path.parent.mkdir(parents=True, exist_ok=True)
+                tmp = cache_path.with_name(cache_path.name + ".tmp")
+                tmp.write_text(json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
+                tmp.replace(cache_path)
+            except OSError as exc:
+                self.log.warning("Khong ghi duoc translation cache: %s", exc)
+
+        for batch_number, batch in enumerate(batches, start=1):
             if not batch:
                 continue
+            self.log.info(
+                "Dich batch %s/%s: %s cau, %s ky tu...",
+                batch_number,
+                total_batches,
+                len(batch),
+                sum(len(str(x or "")) for x in batch),
+            )
+            batch_results: list[TextTranslation] = []
             try:
                 translated = self._tokenrouter_translate_batch(batch, target)
                 if len(translated) != len(batch):
                     raise LocalizationError("Batch delimiter count mismatch.")
                 for source, text in zip(batch, translated):
-                    results.append(TextTranslation(text, "tokenrouter", "ok", target, []))
+                    batch_results.append(TextTranslation(text, "tokenrouter", "ok", target, []))
             except Exception as exc:
                 warning = f"tokenrouter batch: {self._redact_warning(exc)}"
                 self._tokenrouter_cooldown_until = time.monotonic() + 120.0
@@ -504,8 +553,21 @@ class Localizer:
                 for line in batch:
                     item = self.localize_text(line, target)
                     item.warnings = [warning, *item.warnings]
-                    results.append(item)
-        return results
+                    batch_results.append(item)
+            for source, item in zip(batch, batch_results):
+                results[missing_indices[cursor]] = item
+                cursor += 1
+                if cache_path is not None and source.strip() and item.text.strip():
+                    cache[f"{target}\0{source}"] = item.text.strip()
+            save_cache()
+            self.log.info(
+                "Dich tien do: %s/%s batch (%s/%s cau)",
+                batch_number,
+                total_batches,
+                cursor,
+                len(missing_lines),
+            )
+        return [item or TextTranslation("", "none", "ok", target, []) for item in results]
 
     def _make_batches(self, lines: list[str]) -> list[list[str]]:
         batches: list[list[str]] = []
@@ -532,7 +594,8 @@ class Localizer:
     def _tokenrouter_translate_batch(self, lines: list[str], target_language: str) -> list[str]:
         delimiter = "\n---\n"
         system = (
-            f"You are a translator. Translate to {target_language}. Keep brand names and proper nouns. "
+            f"You are a translator. Translate to {target_language}. Keep brand names; transliterate proper names into Latin script. "
+            "Never leave Chinese characters in the translation. "
             f"Translations are separated by the delimiter {delimiter!r}. Keep exactly the same number "
             "of segments and the delimiter. Return only the translated segments."
         )
@@ -592,8 +655,8 @@ class Localizer:
 
     def _openai_translate_text(self, text: str, target_language: str) -> str:
         system = (
-            f"You are a translator. Translate to {target_language}. Keep brand names and proper nouns. "
-            "Return only the translation, no explanation."
+            f"You are a translator. Translate to {target_language}. Keep brand names; transliterate proper nouns into Latin script. "
+            "Never leave Chinese characters in the translation. Return only the translation, no explanation."
         )
         return self._chat(system, text, temperature=0.3)
 

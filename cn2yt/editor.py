@@ -235,7 +235,7 @@ class Editor:
         if self.cfg.trim_start > 0:
             command.extend(["-ss", format_number(self.cfg.trim_start)])
         command.extend(["-i", str(source)])
-        if self.cfg.max_duration_seconds > 0:
+        if self.cfg.max_duration_seconds is not None and self.cfg.max_duration_seconds > 0:
             command.extend(["-t", format_number(self.cfg.max_duration_seconds)])
 
         if plan.has_filters:
@@ -301,7 +301,10 @@ class Editor:
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=self.config.downloader.timeout_seconds,
+                timeout=max(
+                    1800,
+                    int((probe.duration or 0.0) * 8) + 600,
+                ),
                 check=False,
             )
         except FileNotFoundError as exc:

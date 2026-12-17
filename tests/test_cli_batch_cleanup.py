@@ -221,3 +221,48 @@ def test_cli_crawl_warning_when_provider_missing(tmp_path: Path, monkeypatch, ca
     assert "Khong tu dong chay pipeline" in output
     reports = list((tmp_path / "crawl").glob("*.json"))
     assert len(reports) == 1
+
+
+
+def test_cli_batch_approve_all_waiting_requires_confirm_rights(tmp_path: Path, capsys) -> None:
+    config_path = write_config(tmp_path)
+    config = Config.load(config_path)
+    with StateDB(config.state.db_path) as state:
+        for vid in ("7000000000000000001", "7000000000000000002"):
+            state.add_candidate(Candidate(platform="douyin", video_id=vid, url=f"https://www.douyin.com/video/{vid}"))
+            state.block(f"douyin:{vid}", "blocked_license", "no license", category="license")
+        state.add_candidate(Candidate(platform="youtube", video_id="abc", url="https://www.youtube.com/watch?v=abc"))
+        state.block("youtube:abc", "blocked_license", "no license", category="license")
+    rc = cli.main(["--config", str(config_path), "batch-approve", "--source", "douyin", "--all-waiting", "--yes"])
+    assert rc == 2
+    out = capsys.readouterr().out
+    assert "confirm-rights" in out
+    with StateDB(config.state.db_path) as state:
+        assert state.get("douyin:7000000000000000001")["status"] == "blocked_license"
+    rc = cli.main(["--config", str(config_path), "batch-approve", "--source", "douyin", "--all-waiting", "--confirm-rights", "--yes"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "CANH BAO PHAP LY" in out
+    with StateDB(config.state.db_path) as state:
+        for vid in ("7000000000000000001", "7000000000000000002"):
+            row = state.get(f"douyin:{vid}")
+            assert row["status"] == "discovered"
+            assert row["license_override"] == 1
+        assert state.get("youtube:abc")["status"] == "blocked_license"
+        audit = state._conn.execute(
+            "SELECT detail FROM audit WHERE video_key=? AND action='license_approved' ORDER BY id DESC LIMIT 1",
+            ("douyin:7000000000000000001",),
+        ).fetchone()
+        assert "user requested completion; rights confirmed by user" in audit[0]
+
+
+def test_cli_batch_approve_ids_mode(tmp_path: Path, capsys) -> None:
+    config_path = write_config(tmp_path)
+    config = Config.load(config_path)
+    with StateDB(config.state.db_path) as state:
+        state.add_candidate(Candidate(platform="douyin", video_id="7000000000000000003", url="https://www.douyin.com/video/7000000000000000003"))
+        state.block("douyin:7000000000000000003", "blocked_license", "no license", category="license")
+    rc = cli.main(["--config", str(config_path), "batch-approve", "--source", "douyin", "--ids", "7000000000000000003", "--confirm-rights", "--yes"])
+    assert rc == 0
+    with StateDB(config.state.db_path) as state:
+        assert state.get("douyin:7000000000000000003")["license_override"] == 1

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import shutil
 import sys
 from dataclasses import asdict, replace
@@ -151,6 +152,9 @@ def build_parser() -> argparse.ArgumentParser:
     batch_approve.add_argument("--source", choices=list(SOURCE_CHOICES), default=None)
     batch_approve.add_argument("--urls-file", default=None)
     batch_approve.add_argument("--video-ids", default=None, help="Danh sach id, cach nhau boi dau phay.")
+    batch_approve.add_argument("--ids", default=None, help="Danh sach video ID (tach boi dau phay), yeu cau --confirm-rights.")
+    batch_approve.add_argument("--all-waiting", action="store_true", help="Approve tat ca video blocked_license cua --source.")
+    batch_approve.add_argument("--confirm-rights", action="store_true", help="Xac nhan ban da tu xac minh quyen su dung/tai ban.")
     batch_approve.add_argument("--yes", action="store_true", help="Bo qua prompt xac nhan.")
 
     cleanup = sub.add_parser("cleanup", parents=[common], help="Don dep file trung gian theo cleanup policy.")
@@ -553,8 +557,16 @@ def _cmd_batch(config: Config, logger: Any, args: argparse.Namespace) -> int:
 
 
 def _cmd_batch_approve(config: Config, args: argparse.Namespace) -> int:
-    if bool(args.urls_file) == bool(args.video_ids):
-        print("Loi: can dung --urls-file hoac --video-ids (khong dung ca hai).")
+    ids_arg = getattr(args, "ids", None)
+    all_waiting = bool(getattr(args, "all_waiting", False))
+    confirm_rights = bool(getattr(args, "confirm_rights", False))
+    modes = [bool(args.urls_file), bool(args.video_ids), bool(ids_arg), all_waiting]
+    if sum(modes) != 1:
+        print("Loi: can dung mot trong --urls-file, --video-ids, --ids hoac --all-waiting.")
+        return 2
+    if (ids_arg or all_waiting) and not confirm_rights:
+        print("Loi: che do --ids/--all-waiting bat buoc co --confirm-rights.")
+        print("CANH BAO PHAP LY: chi approve khi ban so huu hoac co quyen tai ban hop phap cho tung video.")
         return 2
     keys: list[str] = []
     if args.urls_file:
@@ -567,18 +579,37 @@ def _cmd_batch_approve(config: Config, args: argparse.Namespace) -> int:
             print(f"Loi file URL: {exc}")
             return 2
         keys = [f"{item.source}:{item.video_id}" for item in items]
+    elif args.video_ids or ids_arg:
+        if not args.source:
+            print("Loi: --video-ids/--ids can di kem --source.")
+            return 2
+        raw_ids = ids_arg or args.video_ids
+        ids = [value.strip() for value in str(raw_ids).split(",") if value.strip()]
+        keys = [f"{args.source}:{video_id}" for video_id in ids]
     else:
         if not args.source:
-            print("Loi: --video-ids can di kem --source.")
+            print("Loi: --all-waiting can di kem --source.")
             return 2
-        ids = [value.strip() for value in str(args.video_ids).split(",") if value.strip()]
-        keys = [f"{args.source}:{video_id}" for video_id in ids]
+        with StateDB(config.state.db_path) as state:
+            rows = state.all_videos()
+        keys = [
+            str(row["video_key"])
+            for row in rows
+            if row.get("platform") == args.source
+            and row.get("status") == "blocked_license"
+        ]
     if not keys:
         print("Khong co video nao de approve.")
         return 1
 
-    print("CANH BAO: ban phai tu xac minh quyen tai ban/giay phep cho tung video.")
-    print(f"Se approve {len(keys)} video (license_override=1), khong tai/khong upload.")
+    legal_warning = (
+        "CANH BAO PHAP LY: chi approve khi ban so huu hoac co quyen tai ban hop phap "
+        "cho tung video; YouTube Reused Content co the tu choi kiem tien/go video. "
+        "Approve nay chi bo qua license gate cua cn2yt, khong thay doi quyen cua ban."
+    )
+    print(legal_warning)
+    logging.getLogger("cn2yt.license").warning(legal_warning)
+    print(f"Se approve {len(keys)} video (license_override=1), note='user requested completion; rights confirmed by user', khong tai/khong upload.")
     if not args.yes:
         if not sys.stdin.isatty():
             print("Loi: che do khong tuong tac can them --yes.")
@@ -590,16 +621,16 @@ def _cmd_batch_approve(config: Config, args: argparse.Namespace) -> int:
 
     approved = 0
     missing = 0
+    note = "user requested completion; rights confirmed by user"
     with StateDB(config.state.db_path) as state:
         for key in keys:
-            if state.approve(key):
+            if state.approve(key, note=note):
                 approved += 1
             else:
                 missing += 1
     print(f"approved: {approved}, khong tim thay: {missing}")
     print("Chay lai batch de xu ly cac video da approve.")
     return 0 if approved else 1
-
 
 def _cmd_cleanup(config: Config, logger: Any, args: argparse.Namespace) -> int:
     retention = args.retention_days

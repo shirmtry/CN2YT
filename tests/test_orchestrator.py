@@ -600,3 +600,47 @@ def test_pipeline_render_failure_marks_failed_processing_not_ready(tmp_path: Pat
         assert pipeline.uploader.calls == []
     finally:
         pipeline.close()
+
+
+
+def test_pipeline_partial_dubbing_is_not_marked_ready(tmp_path: Path, monkeypatch) -> None:
+    pipeline = build_pipeline(tmp_path, dry_run=True)
+    pipeline.config.subtitles.enabled = True
+    pipeline.config.dubbing.enabled = True
+    candidate = make_candidate("BV1partialdub")
+    from cn2yt.dubbing import DubbingPhraseFailure, DubbingReport
+    from cn2yt.subtitles import SubtitleOutcome, SubtitleSegment
+
+    segment = SubtitleSegment(0, 1000, "你好", "Xin chào")
+
+    def fake_subtitles(video_path, workdir, config, localizer, **kwargs):
+        output = Path(workdir) / "edited_translated.mp4"
+        output.write_bytes(b"vi-video")
+        return SubtitleOutcome(
+            str(output),
+            {"mode": "hardsub_ocr", "segments_count": 1, "translation_status": "ok"},
+            [segment],
+        )
+
+    def fake_dub(video_path, segments, config, **kwargs):
+        return DubbingReport(
+            provider_used="edge",
+            status="partial",
+            audio_mode="duck",
+            voice="vi-VN-NamMinhNeural",
+            segments_count=1,
+            failed_phrases=[DubbingPhraseFailure(phrase_index=1, text="Xin chào", error_code="edge_close_1006", retries=5)],
+        )
+
+    monkeypatch.setattr("cn2yt.orchestrator.process_video_subtitles", fake_subtitles)
+    monkeypatch.setattr("cn2yt.orchestrator.dub_video", fake_dub)
+    try:
+        pipeline.state.add_candidate(candidate)
+        assert pipeline.process(candidate.key) == "failed"
+        row = pipeline.state.get(candidate.key)
+        assert row is not None and row["status"] == "failed"
+        assert row["meta"]["dubbing"]["status"] == "partial"
+        assert row["meta"]["status_info"]["reason_code"] == "failed_dubbing"
+        assert pipeline.uploader.calls == []
+    finally:
+        pipeline.close()

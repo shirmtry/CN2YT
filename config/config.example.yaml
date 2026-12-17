@@ -81,7 +81,7 @@ subtitles:
   mode: "hardsub"                   # hardsub | softsub | both | auto
   ocr_engine: "rapidocr"            # rapidocr | paddleocr
   ocr_mode: "subtitle_only"         # subtitle_only (chi OCR subtitle_band) | full_frame
-  ocr_sample_fps: 3
+  ocr_sample_fps: 1
   ocr_region: "bottom"
   ocr_bottom_ratio: 0.42
   subtitle_band_ratio: 0.42         # 0.35-0.42 chieu cao phia duoi content rect
@@ -115,7 +115,7 @@ subtitles:
   mask_use_content_rect_fallback: true
   subtitle_placement: "auto"           # auto | content_bottom | letterbox_bottom
   verify_after_burn: true
-  verify_sample_frames: 4
+  verify_sample_frames: 8
   ass_font: "Arial"
   ass_font_size: 48
   ass_primary_color: "&H00FFFFFF"
@@ -147,21 +147,23 @@ dubbing:
   segment_rebalance: true
   phrase_merge:
     enabled: true                      # gop cac cue ngan lien tiep thanh 1 phrase TTS
-    max_gap_ms: 350                    # chi gop khi khoang trong giua 2 cue <= 350ms
-    max_duration_ms: 7000              # gioi han do dai 1 phrase
-    max_chars: 120                     # gioi han ky tu 1 phrase
+    max_gap_ms: 500                    # chi gop khi khoang trong giua 2 cue <= 350ms
+    max_duration_ms: 9000              # gioi han do dai 1 phrase
+    max_chars: 140                     # gioi han ky tu 1 phrase
     cascade_max_shift_ms: 1500         # tong do tre toi da khi day cac cue phia sau
   tts_normalize_lufs: -16.0
   tts_true_peak: -1.5
   tts_lra: 11.0
   tts_compressor: true
   tts_retry_attempts: 5                # so lan retry Edge TTS (exponential backoff + jitter)
-  tts_retry_base_ms: 2000              # backoff co so 2s
-  tts_retry_max_ms: 30000              # backoff toi da 30s
-  tts_final_retry_delay_ms: 60000      # cho 60s va thu lai lan cuoi truoc khi danh dau phrase loi
+  tts_retry_base_ms: 800              # backoff co so 2s
+  tts_retry_max_ms: 5000              # backoff toi da 30s
+  tts_final_retry_delay_ms: 1000      # cho ngan truoc lan thu lai cuoi truoc khi danh dau phrase loi
   tts_voice_fallback: true             # cho phep thu voice du phong (nam <-> nu) khi Edge TTS fail
   tts_fallback_voice_attempts: 3
   tts_cache_enabled: true              # cache TTS theo hash(text+voice+rate)
+  tts_request_delay_ms: 500            # nghi giua cac request Edge TTS de giam 1006/rate-limit
+  tts_cooldown_seconds: 0              # 0 = khong khoa ca video khi mot phrase loi; runner se thu lai theo cache
   edge_ssml_breaks: true
   demucs_model: "htdemucs"
   demucs_device: "cpu"
@@ -193,7 +195,7 @@ editor:
   width: 1920
   height: 1080
   fps: 30
-  speed: 1.03                       # >1 nhanh hon, 1.0 = giu nguyen
+  speed: 1.0                        # 1.0 = giu nguyen timeline goc (khong lech sub/audio)
   audio_normalize: true
   loudnorm: "I=-16:TP=-1.5:LRA=11"
   delogo: []                        # vi du: [{x: 10, y: 10, w: 120, h: 60}]
@@ -204,7 +206,7 @@ editor:
   audio_codec: "aac"
   audio_bitrate: "192k"
   trim_start: 0
-  max_duration_seconds: 0           # 0 = khong cat
+  max_duration_seconds: null        # null/0 = xu ly full duration, khong cat
   extra_filters: []                 # filter FFmpeg bo sung, noi vao chuoi video
   extra_args: []
   ffmpeg_path: "ffmpeg"

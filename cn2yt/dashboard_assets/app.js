@@ -1,5 +1,6 @@
 const REFRESH_MS = __REFRESH_MS__;
 const MAX_PASTE_CHARS = 200000;
+const DEMO_EXCLUDED_IDS = new Set(['7714996039913160441', 'dQw4w9WgXcQ', 'NGpPTQlztBo']);
 
 const ICONS = {
   play: '<svg class="icon" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"></path></svg>',
@@ -32,6 +33,7 @@ const state = {
   lastParse: null,
   playerId: null,
   approveTarget: null,
+  approveAllItems: [],
   actionCache: {},
   lastErrorMessage: ''
 };
@@ -370,6 +372,13 @@ function renderVideos() {
   const vids = state.videos;
   const filtered = Boolean(state.q || state.status !== 'all');
   $('resultInfo').textContent = vids.length + ' video' + (filtered ? ' khớp bộ lọc' : '');
+  const approvable = vids.filter((v) => v.can_approve && !v.license_override && !DEMO_EXCLUDED_IDS.has(String(v.video_id)));
+  state.approveAllItems = approvable;
+  const approveAllBtn = $('approveAllBtn');
+  if (approveAllBtn) {
+    approveAllBtn.hidden = approvable.length === 0;
+    approveAllBtn.textContent = approvable.length > 1 ? ('Approve all waiting (' + approvable.length + ')') : 'Approve all waiting';
+  }
   if (!vids.length) {
     renderEmpty(filtered);
     return;
@@ -419,6 +428,8 @@ function applyViewVisibility() {
 
 function renderLoadError(message) {
   $('resultInfo').textContent = 'Không tải được danh sách video';
+  const approveAllBtn = $('approveAllBtn');
+  if (approveAllBtn) approveAllBtn.hidden = true;
   const html = '<div class="empty-state"><div class="empty-icon" style="background:var(--bad-soft);color:var(--bad-text)">' + ico('alert') + '</div>' +
     '<h3>Không tải được dữ liệu</h3><p>' + esc(message || 'Lỗi kết nối API.') + '</p>' +
     '<button type="button" class="btn primary-soft" data-action="refreshAll">Thử lại</button></div>';

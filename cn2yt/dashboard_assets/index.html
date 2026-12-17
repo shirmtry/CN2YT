@@ -38,6 +38,7 @@
       <span class="stat-pill blocked-failed"><span class="stat-dot"></span>Blocked/Failed <b id="stat-blocked-failed">–</b></span>
     </div>
     <div class="header-actions">
+      <button class="btn small primary-soft" id="approveAllBtn" type="button" hidden title="Approve tất cả video đang chờ license">Approve all waiting</button>
       <span class="server-status" id="serverStatus" title="Trạng thái kết nối API">
         <span class="server-dot"></span><span id="serverText">Online</span>
       </span>
@@ -270,6 +271,46 @@
       <div class="modal-actions approve-actions">
         <button class="btn" type="button" data-close="approveModal">Hủy</button>
         <button class="btn primary" id="approveConfirmBtn" type="button" disabled>Approve &amp; Chạy ngay</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="approveAllModal" role="dialog" aria-modal="true" aria-labelledby="approveAllTitle">
+  <div class="modal narrow approve-modal">
+    <div class="modal-head">
+      <div class="modal-title-wrap">
+        <h3 id="approveAllTitle">Xác nhận quyền sử dụng cho các video chờ duyệt</h3>
+        <div class="modal-sub" id="approveAllSub"></div>
+      </div>
+      <div class="modal-head-actions">
+        <button class="icon-btn small" data-close="approveAllModal" type="button" title="Đóng" aria-label="Đóng">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+    </div>
+    <div class="modal-body">
+      <div class="approve-video-box" id="approveAllList"></div>
+      <div class="approve-warning">
+        <div class="approve-warning-title">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"></path><line x1="12" y1="9" x2="12" y2="13"></line><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>
+          Cảnh báo pháp lý &amp; Reused Content
+        </div>
+        <ul>
+          <li>Chỉ approve nếu bạn sở hữu hoặc có quyền tái bản đối với <b>tất cả</b> video trong danh sách.</li>
+          <li>YouTube áp dụng chính sách Reused Content: dịch, chỉnh sửa hay che phụ đề <b>không tự động miễn trừ bản quyền</b>.</li>
+          <li>Approve chỉ bỏ qua license gate của cn2yt, không thay đổi quyền hợp pháp của bạn.</li>
+        </ul>
+      </div>
+      <label class="approve-check" for="approveAllConfirmCheck">
+        <input type="checkbox" id="approveAllConfirmCheck">
+        <span>Tôi đã tự xác minh quyền sử dụng/tái bản cho tất cả video trong danh sách.</span>
+      </label>
+      <label class="approve-note-label" for="approveAllNoteInput">Ghi chú xác minh (tùy chọn)</label>
+      <input class="input" id="approveAllNoteInput" type="text" maxlength="500" placeholder="user requested completion; rights confirmed by user">
+      <div class="modal-actions approve-actions">
+        <button class="btn" type="button" data-close="approveAllModal">Hủy</button>
+        <button class="btn primary" id="approveAllConfirmBtn" type="button" disabled>Approve tất cả &amp; Chạy ngay</button>
       </div>
     </div>
   </div>

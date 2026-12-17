@@ -212,6 +212,7 @@ class EdgeTTSProvider(TTSProvider):
     def __init__(self, config: DubbingConfig, logger: logging.Logger) -> None:
         self.config = config
         self.log = logger
+        self._cooldown_until = 0.0
 
     def synthesize(
         self,
@@ -221,6 +222,12 @@ class EdgeTTSProvider(TTSProvider):
         *,
         max_attempts: int | None = None,
     ) -> Path:
+        if self._cooldown_until and time.monotonic() < self._cooldown_until:
+            remaining = self._cooldown_until - time.monotonic()
+            error = DubbingError(f"edge-tts dang tam nghi cooldown con {remaining:.1f}s")
+            error.error_code = "edge_cooldown"
+            error.retries = 0
+            raise error
         try:
             import edge_tts
         except ImportError as exc:
@@ -237,10 +244,16 @@ class EdgeTTSProvider(TTSProvider):
                 voice=voice,
                 rate=rate,
                 pitch=self.config.pitch,
+                connect_timeout=8,
+                receive_timeout=45,
+                max_retries=0,
             )
             await communicate.save(str(out_path))
 
         out_path.parent.mkdir(parents=True, exist_ok=True)
+        request_delay_ms = max(0, int(getattr(self.config, "tts_request_delay_ms", 0) or 0))
+        if request_delay_ms > 0:
+            time.sleep((request_delay_ms + random.uniform(0, request_delay_ms * 0.25)) / 1000.0)
         attempts = max(
             1,
             int(max_attempts)
@@ -281,6 +294,9 @@ class EdgeTTSProvider(TTSProvider):
                 )
                 if attempt < attempts:
                     time.sleep(wait_seconds)
+        cooldown = max(0, int(getattr(self.config, "tts_cooldown_seconds", 0) or 0))
+        if cooldown > 0:
+            self._cooldown_until = time.monotonic() + cooldown
         error = DubbingError(f"edge-tts that bai sau {attempts} lan: {last_error}")
         error.error_code = _tts_error_code(last_error)
         error.retries = attempts
@@ -702,62 +718,174 @@ def build_dub_track(
     *,
     ffmpeg_path: str = "ffmpeg",
     logger: logging.Logger | None = None,
+    max_batch_segments: int = 20,
 ) -> Path:
     if not segment_wavs:
         raise DubbingError("Khong co segment TTS de ghep.")
-    command = [ffmpeg_path, "-y", "-hide_banner", "-loglevel", "error"]
-    for path, _ in segment_wavs:
-        command.extend(["-i", str(path)])
-    filters: list[str] = []
-    labels: list[str] = []
-    for index, (_, start_ms) in enumerate(segment_wavs):
-        label = f"a{index}"
-        filters.append(f"[{index}:a]adelay={start_ms}|{start_ms}[{label}]")
-        labels.append(f"[{label}]")
+    log = logger or logging.getLogger("cn2yt.dubbing")
     total_seconds = max(0.1, total_duration_ms / 1000.0)
-    if len(labels) == 1:
-        tail = (
-            f"{labels[0]}volume={tts_volume},apad=whole_dur={total_seconds:.3f},"
-            f"loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.95[out]"
-        )
-    else:
-        tail = (
-            f"{''.join(labels)}amix=inputs={len(labels)}:duration=longest:normalize=0,"
-            f"volume={tts_volume},apad=whole_dur={total_seconds:.3f},"
-            f"loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.95[out]"
-        )
-    filters.append(tail)
-    command.extend(
-        [
-            "-filter_complex",
-            ";".join(filters),
-            "-map",
-            "[out]",
-            "-ar",
-            "48000",
-            "-ac",
-            "2",
-            "-c:a",
-            "pcm_s16le",
-            str(output_wav),
-        ]
-    )
-    result = subprocess.run(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=300,
-        check=False,
-    )
-    if result.returncode != 0 or not output_wav.is_file():
-        tail = (result.stderr or "").strip().splitlines()[-10:]
-        raise DubbingError(f"FFmpeg mix dub loi: {' | '.join(tail)}")
-    (logger or logging.getLogger("cn2yt.dubbing")).info("Da tao dub track: %s", output_wav)
-    return output_wav
+    output_wav.parent.mkdir(parents=True, exist_ok=True)
+    batch_size = max(1, int(max_batch_segments))
 
+    def run_filter_command(command: list[str], timeout_s: int) -> None:
+        result = subprocess.run(
+            command,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(300, timeout_s),
+            check=False,
+        )
+        if result.returncode != 0:
+            tail = (result.stderr or "").strip().splitlines()[-10:]
+            raise DubbingError(f"FFmpeg mix dub loi: {' | '.join(tail)}")
+
+    # Small mixes keep the historical single-command path.
+    if len(segment_wavs) <= batch_size:
+        command = [ffmpeg_path, "-y", "-hide_banner", "-loglevel", "error"]
+        for path, _ in segment_wavs:
+            command.extend(["-i", str(path)])
+        filters: list[str] = []
+        labels: list[str] = []
+        for index, (_, start_ms) in enumerate(segment_wavs):
+            label = f"a{index}"
+            filters.append(f"[{index}:a]adelay={start_ms}|{start_ms}[{label}]")
+            labels.append(f"[{label}]")
+        if len(labels) == 1:
+            tail = (
+                f"{labels[0]}volume={tts_volume},apad=whole_dur={total_seconds:.3f},"
+                f"loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.95[out]"
+            )
+        else:
+            tail = (
+                f"{''.join(labels)}amix=inputs={len(labels)}:duration=longest:normalize=0,"
+                f"volume={tts_volume},apad=whole_dur={total_seconds:.3f},"
+                f"loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.95[out]"
+            )
+        filters.append(tail)
+        command.extend(
+            [
+                "-filter_complex",
+                ";".join(filters),
+                "-map",
+                "[out]",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-c:a",
+                "pcm_s16le",
+                str(output_wav),
+            ]
+        )
+        run_filter_command(command, int(total_seconds * 3) + 300)
+        if not output_wav.is_file():
+            raise DubbingError("FFmpeg khong tao duoc file dub.")
+        log.info("Da tao dub track: %s", output_wav)
+        return output_wav
+
+    # Long videos: mix batches of <=20 inputs via filter_complex_script to keep
+    # the Windows command line safely below the 8191-char limit, then combine.
+    batch_files: list[Path] = []
+    script_files: list[Path] = []
+    try:
+        for batch_index, offset in enumerate(range(0, len(segment_wavs), batch_size)):
+            chunk = segment_wavs[offset : offset + batch_size]
+            batch_wav = output_wav.with_name(f".{output_wav.stem}.batch{batch_index}.wav")
+            batch_files.append(batch_wav)
+            command = [ffmpeg_path, "-y", "-hide_banner", "-loglevel", "error"]
+            for path, _ in chunk:
+                command.extend(["-i", str(path)])
+            filters: list[str] = []
+            labels: list[str] = []
+            for local_index, (_, start_ms) in enumerate(chunk):
+                label = f"a{local_index}"
+                filters.append(f"[{local_index}:a]adelay={start_ms}|{start_ms}[{label}]")
+                labels.append(f"[{label}]")
+            if len(labels) == 1:
+                tail = (
+                    f"{labels[0]}apad=whole_dur={total_seconds:.3f}[out]"
+                )
+            else:
+                tail = (
+                    f"{''.join(labels)}amix=inputs={len(labels)}:duration=longest:normalize=0,"
+                    f"apad=whole_dur={total_seconds:.3f}[out]"
+                )
+            script_path = output_wav.with_name(f".{output_wav.stem}.batch{batch_index}.filter.txt")
+            script_path.write_text(";\n".join([*filters, tail]) + "\n", encoding="utf-8")
+            script_files.append(script_path)
+            command.extend(
+                [
+                    "-/filter_complex",
+                    str(script_path),
+                    "-map",
+                    "[out]",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(batch_wav),
+                ]
+            )
+            log.info(
+                "Mix dub batch %s/%s: %s phrase (offset %s)",
+                batch_index + 1,
+                (len(segment_wavs) + batch_size - 1) // batch_size,
+                len(chunk),
+                offset + 1,
+            )
+            run_filter_command(command, int(total_seconds * 3) + 300)
+            if not batch_wav.is_file() or batch_wav.stat().st_size <= 0:
+                raise DubbingError(f"FFmpeg khong tao duoc batch dub {batch_index}.")
+        final_cmd = [ffmpeg_path, "-y", "-hide_banner", "-loglevel", "error"]
+        for path in batch_files:
+            final_cmd.extend(["-i", str(path)])
+        if len(batch_files) == 1:
+            graph = (
+                f"[0:a]volume={tts_volume},apad=whole_dur={total_seconds:.3f},"
+                "loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.95[out]"
+            )
+        else:
+            labels = "".join(f"[{idx}:a]" for idx in range(len(batch_files)))
+            graph = (
+                f"{labels}amix=inputs={len(batch_files)}:duration=longest:normalize=0,"
+                f"volume={tts_volume},apad=whole_dur={total_seconds:.3f},"
+                "loudnorm=I=-16:TP=-1.5:LRA=11,alimiter=limit=0.95[out]"
+            )
+        final_script = output_wav.with_name(f".{output_wav.stem}.final.filter.txt")
+        final_script.write_text(graph + "\n", encoding="utf-8")
+        script_files.append(final_script)
+        final_cmd.extend(
+            [
+                "-/filter_complex",
+                str(final_script),
+                "-map",
+                "[out]",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-c:a",
+                "pcm_s16le",
+                str(output_wav),
+            ]
+        )
+        run_filter_command(final_cmd, int(total_seconds * 3) + 300)
+        if not output_wav.is_file():
+            raise DubbingError("FFmpeg khong tao duoc file dub cuoi.")
+        log.info("Da tao dub track (batched): %s (%s phrase)", output_wav, len(segment_wavs))
+        return output_wav
+    finally:
+        for path in [*batch_files, *script_files]:
+            try:
+                if path.exists():
+                    path.unlink()
+            except OSError:
+                pass
 
 def _has_audio(video_path: Path, ffprobe_path: str) -> bool:
     try:
@@ -836,7 +964,7 @@ def mix_audio(
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=300,
+                    timeout=1800,
                     check=False,
                 )
                 if extract.returncode != 0:
@@ -903,7 +1031,7 @@ def mix_audio(
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=300,
+                    timeout=1800,
                     check=False,
                 )
                 if mixed.returncode == 0 and output_wav.is_file():
@@ -947,7 +1075,7 @@ def mix_audio(
         text=True,
         encoding="utf-8",
         errors="replace",
-        timeout=300,
+        timeout=1800,
         check=False,
     )
     if result.returncode != 0 or not output_wav.is_file():
@@ -1023,7 +1151,7 @@ def _extract_audio_for_gender(video: Path, output_wav: Path, ffmpeg_path: str) -
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=300,
+            timeout=1800,
             check=False,
         )
         return result.returncode == 0 and output_wav.is_file()
@@ -1105,6 +1233,7 @@ def dub_video(
         detected_gender = str(speaker_one.get("detected_gender") or speaker_one.get("gender") or "unknown")
     if source_gender is None:
         source_gender = detected_gender if detected_gender in ("male", "female") else "unknown"
+    provider_cache: dict[str, TTSProvider] = {}
     report = DubbingReport(
         voice=primary_voice,
         source_gender=source_gender or "unknown",
@@ -1198,7 +1327,10 @@ def dub_video(
                 )
                 providers_tried.append(provider_name)
                 try:
-                    provider = make_provider(provider_name, cfg, log)
+                    provider = provider_cache.get(provider_name)
+                    if provider is None:
+                        provider = make_provider(provider_name, cfg, log)
+                        provider_cache[provider_name] = provider
                     _retries_used, cached = _synthesize_with_cache(
                         provider,
                         provider_name,
@@ -1225,6 +1357,8 @@ def dub_video(
                     warnings.append(
                         f"phrase {index} {provider_name} ({code}): {last_error[:300]}"
                     )
+                    if code == "edge_cooldown":
+                        break
                     if code == "http_404":
                         log.warning(
                             "TTS phrase %s provider %s tra HTTP 404 -> log ro va bo qua "
@@ -1248,7 +1382,7 @@ def dub_video(
                 speaker_id,
                 segment_voice,
             )
-        if not phrase_ready and cfg.tts_final_retry_delay_ms > 0:
+        if not phrase_ready and cfg.tts_final_retry_delay_ms > 0 and last_code != "edge_cooldown":
             delay_seconds = cfg.tts_final_retry_delay_ms / 1000.0
             log.warning(
                 "TTS phrase %s van fail; cho %.0fs va thu lai lan cuoi (voice=%s)",
@@ -1259,7 +1393,10 @@ def dub_video(
             time.sleep(delay_seconds)
             providers_tried.append("edge_final_retry")
             try:
-                provider = make_provider("edge", cfg, log)
+                provider = provider_cache.get("edge")
+                if provider is None:
+                    provider = make_provider("edge", cfg, log)
+                    provider_cache["edge"] = provider
                 _retries_used, cached = _synthesize_with_cache(
                     provider,
                     "edge",

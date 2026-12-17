@@ -475,6 +475,11 @@ def test_dashboard_page_contains_full_modern_ui(tmp_path: Path) -> None:
         "Approve &amp; Chạy tiếp",
         "Thử lại tải",
         "openApproveModal",
+        "openApproveAllModal",
+        "confirmApproveAll",
+        'id="approveAllBtn"',
+        'id="approveAllModal"',
+        'id="approveAllConfirmCheck"',
         "retryDownload",
         "showReasonPopover",
         'id="toast"',
@@ -1208,3 +1213,43 @@ def test_dashboard_stage_fields_and_download_reason_codes(
     assert ready["voice_mapping"]["speakers"]["speaker_01"]["voice_id"] == "vi-VN-NamMinhNeural"
     assert ready["voice_mapping"]["speakers"]["speaker_02"]["voice_id"] == "vi-VN-HoaiMyNeural"
     assert ready["manual_action_required"] is False
+
+
+def test_dashboard_approve_all_excludes_demo_and_runs(tmp_path: Path, monkeypatch) -> None:
+    config = make_config(tmp_path)
+    ids = ["7000000000000000011", "7000000000000000012"]
+    with StateDB(config.state.db_path) as state:
+        for vid in ids:
+            state.add_candidate(Candidate(platform="douyin", video_id=vid, url=f"https://www.douyin.com/video/{vid}"))
+            state.block(f"douyin:{vid}", "blocked_license", "no license", category="license")
+        state.add_candidate(Candidate(platform="youtube", video_id="dQw4w9WgXcQ", url="https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+        state.block("youtube:dQw4w9WgXcQ", "blocked_license", "no license", category="license")
+    captured: dict = {}
+
+    def fake_start(cfg, logger, items, **kwargs):
+        captured["items"] = [item["video_id"] for item in items]
+        return "runapproveall", list(items), kwargs.get("duplicates", 0)
+
+    monkeypatch.setattr("cn2yt.dashboard._start_background_job", fake_start)
+    client = _client(config)
+    assert client.post("/api/videos/approve-all", json={}).status_code == 400
+    resp = client.post(
+        "/api/videos/approve-all",
+        json={"confirm": True, "run_after": True, "ids": ids + ["dQw4w9WgXcQ"]},
+    )
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["approved"] == 2
+    assert payload["run_id"] == "runapproveall"
+    assert set(captured["items"]) == set(ids)
+    with StateDB(config.state.db_path) as state:
+        for vid in ids:
+            row = state.get(f"douyin:{vid}")
+            assert row["license_override"] == 1
+            assert row["status"] == "discovered"
+        assert state.get("youtube:dQw4w9WgXcQ")["status"] == "blocked_license"
+        assert state.get("youtube:dQw4w9WgXcQ")["license_override"] == 0
+    page = client.get("/").text
+    assert 'id="approveAllBtn"' in page
+    assert 'id="approveAllModal"' in page
+    assert 'id="approveAllConfirmCheck"' in page

@@ -83,3 +83,14 @@ def test_paths_resolved_relative_to_project() -> None:
     config = Config.from_dict(raw)
     assert config.state.db_path == PROJECT_ROOT / "data" / "test.sqlite3"
     assert Path(config.state.db_path).is_absolute()
+
+
+def test_null_max_duration_means_full_duration() -> None:
+    raw = minimal_raw()
+    raw["editor"] = {"max_duration_seconds": None, "speed": 1.0}
+    config = Config.from_dict(raw)
+    assert config.editor.max_duration_seconds == 0.0
+    assert config.editor.speed == 1.0
+    raw2 = minimal_raw()
+    raw2["editor"] = {"max_duration_seconds": 0}
+    assert Config.from_dict(raw2).editor.max_duration_seconds == 0.0

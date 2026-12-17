@@ -243,7 +243,19 @@ def test_box_blur_feather_builds_soft_mask_ffmpeg_command(
     cfg = config.subtitles
     ass_path, segments = _make_ass_and_segment(tmp_path, cfg)
     captured: list[list[str]] = []
-    monkeypatch.setattr("cn2yt.subtitles.subprocess.run", _fake_ffmpeg_run(captured))
+    script_contents: list[str] = []
+
+    def fake_run(command, *args, **kwargs):
+        captured.append(list(command))
+        if "-/filter_complex" in command:
+            script_path = Path(command[command.index("-/filter_complex") + 1])
+            if not script_path.is_absolute():
+                script_path = tmp_path / script_path
+            script_contents.append(script_path.read_text(encoding="utf-8"))
+        Path(command[-1]).write_bytes(b"rendered")
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr("cn2yt.subtitles.subprocess.run", fake_run)
     output = tmp_path / "out.mp4"
     mask_original_subtitle_and_burn(
         video,
@@ -256,17 +268,18 @@ def test_box_blur_feather_builds_soft_mask_ffmpeg_command(
     )
     assert output.is_file()
     command = captured[0]
-    assert "-filter_complex" in command
-    graph = command[command.index("-filter_complex") + 1]
+    assert "-/filter_complex" in command
+    assert "-filter_complex" not in command
+    graph = script_contents[0]
     assert "gblur=sigma=12" in graph
     assert "alphamerge" in graph
     assert "overlay=" in graph
     assert "enable='between(t," in graph
     assert "ass=subs.vi.ass" in graph
     assert "crop=" in graph
-    assert "gblur=sigma=12" in graph
     assert any(str(part).endswith(".png") for part in command)
     assert not list(tmp_path.glob("_mask_assets_*"))
+    assert not (tmp_path / "_cn2yt_burn_filter.txt").exists()
 
 
 def test_build_mask_filter_graph_mixed_modes() -> None:

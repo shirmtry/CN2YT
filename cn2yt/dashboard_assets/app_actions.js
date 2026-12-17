@@ -979,6 +979,57 @@ function showReasonPopover(anchor, video) {
   pop.style.top = top + 'px';
 }
 
+function openApproveAllModal() {
+  const items = (state.approveAllItems || []).filter((v) => !DEMO_EXCLUDED_IDS.has(String(v.video_id)));
+  if (!items.length) {
+    toast('Không có video nào đang chờ approve.', 'info');
+    return;
+  }
+  state.approveAllItems = items;
+  $('approveAllSub').textContent = items.length + ' video đang chờ license approval';
+  $('approveAllList').innerHTML = items.map((v) => (
+    '<div class="approve-title" style="font-size:12px;font-weight:600">#' + esc(v.stt || '?') + ' · ' + esc(v.title || v.video_id) +
+    '<span class="approve-sub" style="display:block">' + esc(v.video_id) + '</span></div>'
+  )).join('');
+  $('approveAllConfirmCheck').checked = false;
+  $('approveAllNoteInput').value = '';
+  const btn = $('approveAllConfirmBtn');
+  if (btn.dataset.html) {
+    btn.innerHTML = btn.dataset.html;
+    delete btn.dataset.html;
+  }
+  btn.disabled = true;
+  $('approveAllModal').classList.add('open');
+}
+
+async function confirmApproveAll() {
+  const items = state.approveAllItems || [];
+  if (!items.length) return;
+  if (!$('approveAllConfirmCheck').checked) {
+    toast('Hãy tick xác nhận quyền sử dụng/tái bản cho tất cả video trước khi approve.', 'warn');
+    return;
+  }
+  const btn = $('approveAllConfirmBtn');
+  setButtonBusy(btn, true, 'Đang approve...');
+  try {
+    const ids = items.map((v) => String(v.video_id));
+    const note = $('approveAllNoteInput').value.trim() || 'user requested completion; rights confirmed by user';
+    const result = await api('/api/videos/approve-all', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ confirm: true, note: note, run_after: true, ids: ids })
+    });
+    closeModal('approveAllModal');
+    toast('Đã approve ' + (result.approved || ids.length) + ' video, đang chạy batch.', 'ok', 5500);
+    if (result.run_id) startRunPolling(result.run_id);
+    await refreshAll(false);
+  } catch (e) {
+    toast('Approve tất cả lỗi: ' + e.message, 'bad');
+    setButtonBusy(btn, false);
+    btn.disabled = !$('approveAllConfirmCheck').checked;
+  }
+}
+
 function bindEvents() {
   $('statusFilter').addEventListener('click', (event) => {
     const target = event.target.closest('.seg-btn');
@@ -1086,6 +1137,11 @@ function bindEvents() {
     $('approveConfirmBtn').disabled = !event.target.checked;
   });
   $('approveConfirmBtn').addEventListener('click', confirmApprove);
+  $('approveAllBtn').addEventListener('click', openApproveAllModal);
+  $('approveAllConfirmCheck').addEventListener('change', (event) => {
+    $('approveAllConfirmBtn').disabled = !event.target.checked;
+  });
+  $('approveAllConfirmBtn').addEventListener('click', confirmApproveAll);
 
   document.querySelectorAll('[data-close]').forEach((btn) => {
     btn.addEventListener('click', () => closeModal(btn.dataset.close));

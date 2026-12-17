@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import subprocess
@@ -106,10 +107,16 @@ class RapidOCREngine:
             raise SubtitleError(
                 "Thieu rapidocr-onnxruntime. Chay: pip install rapidocr-onnxruntime opencv-python numpy"
             ) from exc
-        self.engine = RapidOCR()
+        try:
+            self.engine = RapidOCR(
+                det_limit_type="max",
+                det_limit_side_len=1280,
+            )
+        except Exception:
+            self.engine = RapidOCR()
 
     def __call__(self, image: Any) -> Any:
-        result, _ = self.engine(image, use_det=True, use_cls=True, use_rec=True)
+        result, _ = self.engine(image, use_det=True, use_cls=False, use_rec=True)
         return result or []
 
 
@@ -1222,6 +1229,7 @@ def extract_hardsub_segments(
     frames: list[dict[str, Any]] = []
     next_sample = 0.0
     frame_index = 0
+    next_progress_pct = 10
     while True:
         ok, frame = capture.read()
         if not ok:
@@ -1294,12 +1302,17 @@ def extract_hardsub_segments(
                 sum(float(item["score"]) for item in entries) / len(entries),
                 " ".join(str(item["text"]) for item in entries),
             )
-        if len(frames) % 50 == 0:
-            log.info(
-                "OCR tien do: %s/%s mau",
-                len(frames),
-                int((duration_ms or 0) / interval_ms),
-            )
+        expected_total = max(1, int(math.ceil((duration_ms or 0) / interval_ms))) if duration_ms else 0
+        if expected_total:
+            pct = min(100, int(len(frames) * 100 / expected_total))
+            if pct >= next_progress_pct:
+                log.info(
+                    "OCR tien do: %s%% (%s/%s mau)",
+                    pct,
+                    len(frames),
+                    expected_total,
+                )
+                next_progress_pct = (pct // 10 + 1) * 10
         next_sample += interval_ms
         frame_index += 1
     capture.release()
@@ -1392,11 +1405,38 @@ def parse_srt_file(path: Path) -> list[SubtitleSegment]:
     return segments
 
 
+def _sanitize_translated_text(text: str) -> str:
+    value = str(text or "")
+    if not _CJK_RUN_RE.search(value):
+        return value
+    cleaned = _CJK_RUN_RE.sub("", value)
+    cleaned = re.sub(r"\s+([,.;:!?])", r"\1", cleaned)
+    cleaned = re.sub(r"([,;:])\s*([,.;:!?])", r"\2", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    return cleaned or "…"
+
+
+def _translate_lines_compat(
+    localizer: Localizer,
+    lines: list[str],
+    target_language: str,
+    *,
+    cache_dir: Path | None = None,
+):
+    try:
+        return localizer.translate_lines(
+            lines, target_language, cache_dir=cache_dir
+        )
+    except TypeError:
+        return localizer.translate_lines(lines, target_language)
+
+
 def translate_segments(
     segments: list[SubtitleSegment],
     localizer: Localizer,
     target_language: str,
     *,
+    cache_dir: Path | None = None,
     logger: logging.Logger | None = None,
 ) -> SubtitleTranslation:
     log = (logger or logging.getLogger("cn2yt.subtitles")).getChild("translate")
@@ -1411,12 +1451,14 @@ def translate_segments(
             unique.append(source)
     if not unique:
         return SubtitleTranslation("none", "no_segments", target_language, [])
-    results = localizer.translate_lines(unique, target_language)
+    results = _translate_lines_compat(
+        localizer, unique, target_language, cache_dir=cache_dir
+    )
     providers: list[str] = []
     statuses: list[str] = []
     warnings: list[str] = []
     for source, result in zip(unique, results):
-        mapping[source] = result.text
+        mapping[source] = _sanitize_translated_text(result.text)
         providers.append(result.provider_used)
         statuses.append(result.status)
         warnings.extend(result.warnings)
@@ -1477,6 +1519,7 @@ def translate_segments_with_memory(
     *,
     memory_segments: list[SubtitleSegment] | None = None,
     min_similarity: float = 0.95,
+    cache_dir: Path | None = None,
     logger: logging.Logger | None = None,
 ) -> SubtitleTranslation:
     """Dich segment, tai su dung ban dich cu chi khi trung khop hoac rat giong.
@@ -1533,12 +1576,14 @@ def translate_segments_with_memory(
         return SubtitleTranslation(
             "memory", "ok", target_language, [], memory_reused=reused_segments
         )
-    results = localizer.translate_lines(unique, target_language)
+    results = _translate_lines_compat(
+        localizer, unique, target_language, cache_dir=cache_dir
+    )
     providers: list[str] = []
     statuses: list[str] = []
     warnings: list[str] = []
     for source, result in zip(unique, results):
-        mapping[source] = result.text
+        mapping[source] = _sanitize_translated_text(result.text)
         providers.append(result.provider_used)
         statuses.append(result.status)
         warnings.extend(result.warnings)
@@ -2459,6 +2504,119 @@ def _cleanup_path(path: Path | None) -> None:
         pass
 
 
+def _burn_with_opencv_mask(
+    input_path: Path,
+    output_path: Path,
+    subtitles_path: Path,
+    boxes: list[dict[str, Any]],
+    config: SubtitlesConfig,
+    *,
+    ffmpeg_path: str,
+    crf: int,
+    preset: str,
+    width: int,
+    height: int,
+    logger: logging.Logger,
+) -> Path:
+    import cv2
+    import numpy as np
+
+    capture = cv2.VideoCapture(str(input_path))
+    if not capture.isOpened():
+        raise SubtitleError(f"Khong mo duoc video input: {input_path}")
+    fps = capture.get(cv2.CAP_PROP_FPS) or 30.0
+    frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+    alpha_cache: dict[tuple[int, int, int], np.ndarray] = {}
+    command = [
+        ffmpeg_path, "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "rawvideo", "-pix_fmt", "bgr24",
+        "-s", f"{width}x{height}", "-r", f"{fps:.3f}", "-i", "-",
+        "-i", str(input_path),
+        "-vf", f"ass={subtitles_path.name}",
+        "-map", "0:v:0", "-map", "1:a:0?",
+        "-c:v", "libx264", "-preset", preset, "-crf", str(crf),
+        "-pix_fmt", "yuv420p", "-c:a", "copy", "-movflags", "+faststart",
+        str(output_path),
+    ]
+    process = subprocess.Popen(
+        command,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        cwd=str(subtitles_path.parent),
+    )
+    assert process.stdin is not None
+    sigma = float(config.mask_blur_sigma)
+    feather_px = int(config.mask_feather_px)
+    frame_index = 0
+    next_log = 10
+    try:
+        while True:
+            ok, frame = capture.read()
+            if not ok or frame is None:
+                break
+            timestamp_ms = frame_index * 1000.0 / fps
+            for box in boxes:
+                start_ms = box.get("start_ms")
+                end_ms = box.get("end_ms")
+                if start_ms is not None and end_ms is not None:
+                    if not (int(start_ms) - 30 <= timestamp_ms <= int(end_ms) + 30):
+                        continue
+                x = max(0, int(box.get("x", 0)))
+                y = max(0, int(box.get("y", 0)))
+                w = min(width - x, max(0, int(box.get("w", 0))))
+                h = min(height - y, max(0, int(box.get("h", 0))))
+                if w <= 0 or h <= 0:
+                    continue
+                mode = str(box.get("mode") or config.mask_mode).lower()
+                roi = frame[y : y + h, x : x + w]
+                if mode in ("box_blur", "box_blur_feather"):
+                    blurred = cv2.GaussianBlur(roi, (0, 0), sigma)
+                    if mode == "box_blur_feather":
+                        key = (h, w, feather_px)
+                        alpha = alpha_cache.get(key)
+                        if alpha is None:
+                            alpha = _feather_alpha(h, w, feather_px)
+                            alpha_cache[key] = alpha
+                        a = (alpha.astype(np.float32) / 255.0)[:, :, None]
+                        frame[y : y + h, x : x + w] = (roi.astype(np.float32) * (1.0 - a) + blurred.astype(np.float32) * a).astype(np.uint8)
+                    else:
+                        frame[y : y + h, x : x + w] = blurred
+                elif mode == "color_match":
+                    color = box.get("color_bgr")
+                    if isinstance(color, (list, tuple)) and len(color) == 3:
+                        frame[y : y + h, x : x + w] = np.array(color, dtype=np.uint8)
+                    else:
+                        frame[y : y + h, x : x + w] = (int(np.mean(roi)), int(np.mean(roi)), int(np.mean(roi)))
+                elif mode == "box_black":
+                    frame[y : y + h, x : x + w] = 0
+            process.stdin.write(frame.tobytes())
+            frame_index += 1
+            if frame_count > 0:
+                pct = min(100, int(frame_index * 100 / frame_count))
+                if pct >= next_log:
+                    logger.info("Mask+burn (OpenCV) tien do: %s%% (%s/%s frame)", pct, frame_index, frame_count)
+                    next_log = (pct // 10 + 1) * 10
+    finally:
+        try:
+            process.stdin.close()
+        except OSError:
+            pass
+        try:
+            stderr_data = process.stderr.read() if process.stderr else b""
+            returncode = process.wait(timeout=60)
+        except Exception:
+            process.kill()
+            returncode = -1
+            stderr_data = b""
+        capture.release()
+    if returncode != 0 or not output_path.is_file():
+        tail = (stderr_data or b"").decode("utf-8", errors="replace").strip().splitlines()[-10:]
+        raise SubtitleError(f"FFmpeg burn (OpenCV mask) loi: {' | '.join(tail)}")
+    logger.info("Da burn phu de (OpenCV mask): %s", output_path)
+    return output_path
+
+
 def mask_original_subtitle_and_burn(
     video_in: str | Path,
     video_out: str | Path,
@@ -2499,6 +2657,8 @@ def mask_original_subtitle_and_burn(
     inpaint_temp: Path | None = None
     asset_dir: Path | None = None
     temp_root: Path | None = None
+    mask_png_paths: list[Path] = []
+    burn_filter_script: Path | None = None
     resolved_mode = config.mask_mode if mask_active else "none"
 
     def _temp_dir() -> Path:
@@ -2576,6 +2736,23 @@ def mask_original_subtitle_and_burn(
                 ]
             )
         elif mask_active and boxes and not use_box_black:
+            if len(boxes) > 8:
+                _burn_with_opencv_mask(
+                    input_path,
+                    actual_output,
+                    subtitles_path,
+                    boxes,
+                    config,
+                    ffmpeg_path=ffmpeg_path,
+                    crf=crf,
+                    preset=preset,
+                    width=width,
+                    height=height,
+                    logger=log,
+                )
+                if actual_output != output_path:
+                    os.replace(actual_output, output_path)
+                return output_path
             asset_dir = _temp_dir() / "mask_assets"
             asset_dir.mkdir(parents=True, exist_ok=True)
             input_index = 1
@@ -2586,6 +2763,7 @@ def mask_original_subtitle_and_burn(
                     filename = f"mask_{index}.png"
                     png_path = asset_dir / filename
                     _write_mask_png(png_path, box, mode, config)
+                    mask_png_paths.append(png_path)
                     box["_input_index"] = input_index
                     input_index += 1
                     input_paths.append(str(png_path))
@@ -2605,7 +2783,18 @@ def mask_original_subtitle_and_burn(
                         relative_path,
                     ]
                 )
-            command.extend(["-filter_complex", graph, "-map", "[v]", "-map", "0:a:0?"])
+            burn_filter_script = subtitles_path.parent / "_cn2yt_burn_filter.txt"
+            burn_filter_script.write_text(graph + "\n", encoding="utf-8")
+            command.extend(
+                [
+                    "-/filter_complex",
+                    burn_filter_script.name,
+                    "-map",
+                    "[v]",
+                    "-map",
+                    "0:a:0?",
+                ]
+            )
         else:
             command.extend(
                 [
@@ -2679,6 +2868,9 @@ def mask_original_subtitle_and_burn(
         _cleanup_path(asset_dir)
         _cleanup_path(inpaint_temp)
         _cleanup_path(temp_root)
+        for png_path in mask_png_paths:
+            _cleanup_path(png_path)
+        _cleanup_path(burn_filter_script)
 
 
 def fill_missing_bboxes(
@@ -2971,6 +3163,120 @@ def find_source_srt(workdir: Path) -> Path | None:
     return max(candidates, key=lambda path: path.stat().st_size) if candidates else None
 
 
+def _ocr_cache_info(workdir: Path, video_path: Path, cfg: SubtitlesConfig) -> dict[str, Any] | None:
+    path = workdir / "ocr_cache.json"
+    if not path.is_file():
+        return None
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    try:
+        stat = video_path.stat()
+    except OSError:
+        return None
+    sig = payload.get("signature")
+    if not isinstance(sig, dict):
+        return None
+    expected = {
+        "video_name": video_path.name,
+        "video_size": stat.st_size,
+        "video_mtime_ns": stat.st_mtime_ns,
+        "ocr_engine": cfg.ocr_engine,
+        "ocr_mode": cfg.ocr_mode,
+        "subtitle_band_ratio": cfg.subtitle_band_ratio,
+        "ocr_min_confidence": cfg.ocr_min_confidence,
+        "phrase_merge_enabled": cfg.phrase_merge_enabled,
+        "phrase_merge_gap_ms": cfg.phrase_merge_gap_ms,
+        "phrase_max_chars": cfg.phrase_max_chars,
+        "phrase_merge_max_duration_ms": cfg.phrase_merge_max_duration_ms,
+    }
+    for key, value in expected.items():
+        if sig.get(key) != value:
+            return None
+    try:
+        cached_fps = float(sig.get("ocr_sample_fps") or 0)
+        configured_fps = float(cfg.ocr_sample_fps)
+    except (TypeError, ValueError):
+        return None
+    if cached_fps + 1e-6 < configured_fps:
+        return None
+    return payload
+
+
+def _load_ocr_cache(workdir: Path, video_path: Path, cfg: SubtitlesConfig) -> list[SubtitleSegment] | None:
+    payload = _ocr_cache_info(workdir, video_path, cfg)
+    if payload is None:
+        return None
+    items = payload.get("segments")
+    if not isinstance(items, list):
+        return None
+    segments: list[SubtitleSegment] = []
+    for item in items:
+        if not isinstance(item, dict):
+            return None
+        try:
+            segments.append(
+                SubtitleSegment(
+                    start_ms=int(item.get("start_ms") or 0),
+                    end_ms=int(item.get("end_ms") or 0),
+                    text_src=str(item.get("text_src") or ""),
+                    text_translated=str(item.get("text_translated") or ""),
+                    confidence=float(item.get("confidence") or 0.0),
+                    effective_start_ms=(
+                        int(item["effective_start_ms"])
+                        if item.get("effective_start_ms") is not None
+                        else None
+                    ),
+                    effective_end_ms=(
+                        int(item["effective_end_ms"])
+                        if item.get("effective_end_ms") is not None
+                        else None
+                    ),
+                    bbox=item.get("bbox"),
+                    line_bboxes=list(item.get("line_bboxes") or []),
+                    speaker_id=str(item.get("speaker_id") or ""),
+                    speaker_confidence=float(item.get("speaker_confidence") or 0.0),
+                    voice_id=str(item.get("voice_id") or ""),
+                )
+            )
+        except (TypeError, ValueError):
+            return None
+    return segments
+
+
+def _save_ocr_cache(
+    workdir: Path, video_path: Path, cfg: SubtitlesConfig, segments: list[SubtitleSegment]
+) -> None:
+    try:
+        stat = video_path.stat()
+        payload = {
+            "signature": {
+                "video_name": video_path.name,
+                "video_size": stat.st_size,
+                "video_mtime_ns": stat.st_mtime_ns,
+                "ocr_engine": cfg.ocr_engine,
+                "ocr_mode": cfg.ocr_mode,
+                "ocr_sample_fps": cfg.ocr_sample_fps,
+                "subtitle_band_ratio": cfg.subtitle_band_ratio,
+                "ocr_min_confidence": cfg.ocr_min_confidence,
+                "phrase_merge_enabled": cfg.phrase_merge_enabled,
+                "phrase_merge_gap_ms": cfg.phrase_merge_gap_ms,
+                "phrase_max_chars": cfg.phrase_max_chars,
+                "phrase_merge_max_duration_ms": cfg.phrase_merge_max_duration_ms,
+            },
+            "segments": [segment.as_dict() for segment in segments],
+        }
+        path = workdir / "ocr_cache.json"
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
 def process_video_subtitles(
     video_path: Path,
     workdir: Path,
@@ -2991,9 +3297,16 @@ def process_video_subtitles(
         segments = parse_srt_file(srt_path)
         log.info("Dung phu de co san %s: %s segment", srt_path.name, len(segments))
     else:
-        segments = extract_hardsub_segments(
-            video_path, config=cfg, logger=log
-        )
+        cached_segments = _load_ocr_cache(workdir, video_path, cfg)
+        if cached_segments is not None:
+            segments = cached_segments
+            log.info("Dung OCR cache: %s segment", len(segments))
+        else:
+            segments = extract_hardsub_segments(
+                video_path, config=cfg, logger=log
+            )
+            if segments:
+                _save_ocr_cache(workdir, video_path, cfg, segments)
     if not segments:
         info = {
             "mode": "hardsub_ocr" if source_kind == "ocr" else "hardsub_srt",
@@ -3008,7 +3321,9 @@ def process_video_subtitles(
         log.warning("Khong OCR/parse duoc phu de; giu video goc.")
         return SubtitleOutcome(str(video_path), info, segments)
 
-    translation = translate_segments(segments, localizer, cfg.target_language, logger=log)
+    translation = translate_segments(
+        segments, localizer, cfg.target_language, cache_dir=workdir, logger=log
+    )
     source_srt_path = build_srt_file(
         segments, workdir / "subs.zh.srt", use_translation=False
     )

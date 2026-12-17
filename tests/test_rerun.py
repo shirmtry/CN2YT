@@ -73,7 +73,7 @@ def test_translate_segments_with_memory_reuses_exact_normalized_match() -> None:
     assert localizer.calls == [["全新的句子"]]
     assert new[0].text_translated == old[0].text_translated
     assert new[1].text_translated == old[1].text_translated
-    assert new[2].text_translated == "VI:全新的句子"
+    assert new[2].text_translated == "VI:"
     assert result.memory_reused == 2
     assert result.provider_used == "fake+memory"
     assert result.status == "ok"
@@ -109,7 +109,7 @@ def test_translate_segments_with_memory_does_not_reuse_weak_fuzzy_match() -> Non
         new, localizer, "vi", memory_segments=old
     )
     assert localizer.calls == [[new_source]]
-    assert new[0].text_translated == "VI:" + new_source
+    assert new[0].text_translated == "VI:"
     assert result.memory_reused == 0
     assert result.provider_used == "fake"
 
@@ -123,7 +123,7 @@ def test_translate_segments_with_memory_ignores_untranslated_memory_entries() ->
     )
     assert localizer.calls == [["你好世界"]]
     assert result.memory_reused == 0
-    assert new[0].text_translated == "VI:你好世界"
+    assert new[0].text_translated == "VI:"
 
 
 def test_timelines_match_requires_same_frames_and_resolution() -> None:

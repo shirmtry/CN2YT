@@ -342,6 +342,8 @@ class DubbingConfig:
     tts_voice_fallback: bool = True
     tts_fallback_voice_attempts: int = 3
     tts_cache_enabled: bool = True
+    tts_request_delay_ms: int = 0
+    tts_cooldown_seconds: int = 0
     tts_normalize_lufs: float = -16.0
     tts_true_peak: float = -1.5
     tts_lra: float = 11.0
@@ -375,7 +377,7 @@ class EditorConfig:
     audio_codec: str = "aac"
     audio_bitrate: str = "192k"
     trim_start: float = 0.0
-    max_duration_seconds: float = 0.0
+    max_duration_seconds: float | None = 0.0
     extra_filters: list[str] = field(default_factory=list)
     extra_args: list[str] = field(default_factory=list)
     ffmpeg_path: str = "ffmpeg"
@@ -1279,6 +1281,22 @@ class Config:
                 ),
             ),
             tts_cache_enabled=_as_bool(dub_raw.get("tts_cache_enabled"), True),
+            tts_request_delay_ms=max(
+                0,
+                _as_int(
+                    dub_raw.get("tts_request_delay_ms"),
+                    "dubbing.tts_request_delay_ms",
+                    0,
+                ),
+            ),
+            tts_cooldown_seconds=max(
+                0,
+                _as_int(
+                    dub_raw.get("tts_cooldown_seconds"),
+                    "dubbing.tts_cooldown_seconds",
+                    0,
+                ),
+            ),
             output_suffix=str(dub_raw.get("output_suffix", "_dubbed_vi")),
             openai_compatible=OpenAICompatibleTTSConfig(
                 api_key=str(tts_raw.get("api_key", "") or "").strip(),

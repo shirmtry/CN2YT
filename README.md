@@ -474,6 +474,23 @@ Thứ tự: `yt-dlp` (cookie browser/file) -> `DouyinSolver` -> `avd`. Nếu t�
 
 ---
 
+## Chạy video dài & approve batch
+
+- **Không còn giới hạn 60 giây**: `editor.max_duration_seconds: null` (hoặc `0`) xử lý full duration; `editor.speed: 1.0` giữ nguyên timeline gốc để sub/audio không lệch.
+- **OCR tối ưu**: mặc định sample `ocr_sample_fps: 1` (1–2 fps), RapidOCR giới hạn cạnh dài 1280 + bỏ cls, cache `ocr_cache.json` theo kích thước/mtime video và cấu hình; cache fps cao hơn dùng lại được cho fps thấp hơn; log tiến độ mỗi 10%.
+- **Dịch có resume**: cache `translation_cache.json` trong workdir theo target + text; log tiến độ từng batch; prompt cấm để lại chữ Hán trong bản dịch; hậu xử lý loại bỏ CJK còn sót.
+- **Dubbing dài**: TTS cache theo video/segment/speaker/voice/text/rate; Edge TTS có delay giữa request, retry backoff, cooldown tránh hammer; `max_speedup 1.15`, `silence_pad_ms 40`, loudnorm + compressor; `tts_voice_fallback` bị vô hiệu để giữ 1 speaker = 1 voice.
+- **Mix audio nhiều phrase**: <=20 phrase dùng một lệnh FFmpeg; >20 phrase chia batch 20 phrase, ghi filter graph vào file và dùng `-/filter_complex` (FFmpeg 9) rồi trộn batch cuối — không vượt giới hạn command line Windows 8191 ký tự.
+- **Mask nhiều bbox**: <=30 box dùng filter graph file (`-/filter_complex`) với PNG temp; >30 box dùng OpenCV render mask mềm từng frame rồi pipe raw frame vào FFmpeg burn ASS.
+- **Approve batch có xác nhận**:
+  ```powershell
+  .\.venv\Scripts\python.exe -m cn2yt batch-approve --source douyin --all-waiting --confirm-rights --yes
+  .\.venv\Scripts\python.exe -m cn2yt batch-approve --source douyin --ids 7686439532220255488,7711391420342390054 --confirm-rights --yes
+  ```
+  CLI in cảnh báo pháp lý, yêu cầu `--confirm-rights` cho `--ids/--all-waiting`, ghi audit `license_approved` note `user requested completion; rights confirmed by user`. Dashboard có nút **Approve all waiting** + modal checkbox xác nhận, vẫn giữ Approve từng video; demo IDs bị loại khỏi approve-all.
+- **Retry/resume**: stage lỗi (kể cả dubbing `partial` có phrase TTS lỗi) không được đánh dấu ready; chạy lại sẽ dùng OCR/translation/TTS cache và tiếp tục phrase còn thiếu. Khi còn phrase lỗi sau các vòng retry, báo rõ `failed_dubbing` và danh sách phrase trong `dubbing_report.json`.
+- **Troubleshooting Edge TTS 1006**: giảm tốc độ request (`tts_request_delay_ms`), tăng `tts_cooldown_seconds`, tránh chạy nhiều video song song; kiểm tra mạng; không đổi voice giữa chừng.
+
 ## 7. Vận hành & xử lý lỗi
 
 - **Chống trùng**: khóa `platform:video_id`; video `uploaded`/`blocked_*` không xử lý lại; dashboard chặn enqueue/rerun đồng thời bằng khóa trong tiến trình.

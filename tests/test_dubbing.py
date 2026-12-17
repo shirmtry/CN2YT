@@ -465,3 +465,30 @@ def test_openai_tts_error_redacts_key(tmp_path: Path, monkeypatch) -> None:
         provider.synthesize("Xin chào", "alloy", tmp_path / "out.mp3")
     assert key not in str(excinfo.value)
     assert "<redacted>" in str(excinfo.value)
+
+
+def test_build_dub_track_long_uses_filter_scripts_and_stays_short(tmp_path: Path, monkeypatch) -> None:
+    segment_wavs = []
+    for index in range(45):
+        wav = tmp_path / f"seg_{index}.wav"
+        wav.write_bytes(b"wav")
+        segment_wavs.append((wav, index * 400))
+    output = tmp_path / "dub.wav"
+    captured: list[list[str]] = []
+
+    def fake_run(cmd, **kwargs):
+        captured.append(list(cmd))
+        assert len(" ".join(str(x) for x in cmd)) < 8191
+        assert "-filter_complex" not in cmd
+        assert "-/filter_complex" in cmd
+        script_path = Path(cmd[cmd.index("-/filter_complex") + 1])
+        assert script_path.is_file()
+        Path(cmd[-1]).write_bytes(b"batch-wav")
+        return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr("cn2yt.dubbing.subprocess.run", fake_run)
+    build_dub_track(segment_wavs, output, total_duration_ms=20000, tts_volume=1.0)
+    assert output.is_file()
+    assert len(captured) == 4  # 3 batches of 20/20/5 + final mix
+    assert not list(tmp_path.glob(".*batch*.wav"))
+    assert not list(tmp_path.glob(".*filter.txt"))
