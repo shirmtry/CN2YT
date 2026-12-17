@@ -49,6 +49,10 @@ class EditError(PipelineError):
     pass
 
 
+class WatermarkError(PipelineError):
+    """Loi render/QA watermark."""
+
+
 class LocalizationError(PipelineError):
     pass
 

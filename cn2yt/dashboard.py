@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -14,8 +17,16 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+import yaml
 
-from .config import Config
+from .config import (
+    PROJECT_ROOT,
+    WATERMARK_POSITIONS,
+    Config,
+    ConfigError,
+    WatermarkConfig,
+    resolve_path,
+)
 from .dashboard_ui import render_page
 from .dubbing import probe_duration_ms
 from .library_index import load_index
@@ -1307,12 +1318,214 @@ def rerun_mask_for_video(
     return result_info
 
 
+WATERMARK_ASSETS_DIR = PROJECT_ROOT / "assets"
+_WATERMARK_IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".svg"}
+
+
+def _watermark_relative_path(path: Path | None) -> str:
+    if path is None:
+        return ""
+    try:
+        return path.resolve().relative_to(PROJECT_ROOT).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def _watermark_dict(config: Config) -> dict[str, Any]:
+    wm = config.watermark
+    assets: list[dict[str, str]] = []
+    if WATERMARK_ASSETS_DIR.is_dir():
+        for item in sorted(WATERMARK_ASSETS_DIR.iterdir()):
+            if item.is_file() and item.suffix.lower() in _WATERMARK_IMAGE_SUFFIXES:
+                assets.append({
+                    "name": item.name,
+                    "path": f"assets/{item.name}",
+                    "url": f"/api/watermark/asset/{item.name}",
+                })
+    return {
+        "enabled": bool(wm.enabled),
+        "type": wm.type,
+        "image_path": _watermark_relative_path(wm.image_path),
+        "position": wm.position,
+        "opacity": float(wm.opacity),
+        "scale": float(wm.scale),
+        "margin_percent": float(wm.margin_percent),
+        "start_seconds": float(wm.start_seconds),
+        "end_seconds": wm.end_seconds,
+        "text": wm.text,
+        "font_path": _watermark_relative_path(wm.font_path) if wm.font_path else "",
+        "text_color": wm.text_color,
+        "crf": int(wm.crf),
+        "preset": wm.preset,
+        "positions": list(WATERMARK_POSITIONS),
+        "assets": assets,
+    }
+
+
+def _watermark_config_from_payload(payload: dict[str, Any], existing: WatermarkConfig) -> WatermarkConfig:
+    def pick(name: str, default: Any) -> Any:
+        return payload.get(name, default)
+
+    end_raw = pick("end_seconds", existing.end_seconds)
+    end_seconds: float | None
+    if end_raw in (None, ""):
+        end_seconds = None
+    else:
+        try:
+            end_seconds = float(end_raw)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError("watermark.end_seconds phai la so hoac null.") from exc
+    try:
+        cfg = WatermarkConfig(
+            enabled=bool(pick("enabled", existing.enabled)),
+            type=str(pick("type", existing.type) or existing.type).lower().strip(),
+            image_path=resolve_path(pick("image_path", _watermark_relative_path(existing.image_path)) or None),
+            position=str(pick("position", existing.position) or existing.position).lower().strip(),
+            opacity=float(pick("opacity", existing.opacity)),
+            scale=float(pick("scale", existing.scale)),
+            margin_percent=float(pick("margin_percent", existing.margin_percent)),
+            start_seconds=float(pick("start_seconds", existing.start_seconds)),
+            end_seconds=end_seconds,
+            text=str(pick("text", existing.text) or existing.text),
+            font_path=resolve_path(pick("font_path", _watermark_relative_path(existing.font_path) if existing.font_path else None) or None),
+            text_color=str(pick("text_color", existing.text_color) or existing.text_color),
+            crf=int(pick("crf", existing.crf)),
+            preset=str(pick("preset", existing.preset) or existing.preset),
+        )
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"Gia tri watermark khong hop le: {exc}") from exc
+    cfg.validate()
+    return cfg
+
+
+def _save_watermark_config_file(path: Path, wm: WatermarkConfig) -> None:
+    if not path.is_file():
+        raise ConfigError(f"Khong tim thay file config de luu watermark: {path}")
+    raw_block = {
+        "enabled": bool(wm.enabled),
+        "type": wm.type,
+        "image_path": _watermark_relative_path(wm.image_path) if wm.image_path else "",
+        "position": wm.position,
+        "opacity": float(wm.opacity),
+        "scale": float(wm.scale),
+        "margin_percent": float(wm.margin_percent),
+        "start_seconds": float(wm.start_seconds),
+        "end_seconds": wm.end_seconds,
+        "text": wm.text,
+        "font_path": _watermark_relative_path(wm.font_path) if wm.font_path else "",
+        "text_color": wm.text_color,
+        "crf": int(wm.crf),
+        "preset": wm.preset,
+    }
+    dump = yaml.safe_dump({"watermark": raw_block}, allow_unicode=True, sort_keys=False).splitlines()
+    lines = path.read_text(encoding="utf-8").splitlines()
+    start_index = next((i for i, line in enumerate(lines) if line.startswith("watermark:")), None)
+    if start_index is not None:
+        end_index = len(lines)
+        for i in range(start_index + 1, len(lines)):
+            line = lines[i]
+            if line.strip() and not line.startswith((" ", "\t")):
+                end_index = i
+                break
+        lines = lines[:start_index] + dump + [""] + lines[end_index:]
+    else:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.extend(dump)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
 def create_app(config: Config, logger: logging.Logger) -> FastAPI:
     app = FastAPI(title="cn2yt dashboard")
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> HTMLResponse:
         return HTMLResponse(render_page(config.dashboard.refresh_seconds))
+
+    @app.get("/api/watermark")
+    def watermark_get() -> JSONResponse:
+        return JSONResponse(_watermark_dict(config))
+
+    @app.post("/api/watermark/settings")
+    async def watermark_settings(request: Request) -> JSONResponse:
+        payload = await _read_optional_json(request)
+        try:
+            wm = _watermark_config_from_payload(payload, config.watermark)
+            _save_watermark_config_file(Path(config.path), wm)
+        except ConfigError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        except OSError as exc:
+            raise HTTPException(500, f"Khong luu duoc config watermark: {exc}") from exc
+        config.watermark = wm
+        if isinstance(config.raw, dict):
+            config.raw["watermark"] = payload
+        logger.info(
+            "Cap nhat watermark: enabled=%s type=%s position=%s opacity=%s scale=%s",
+            wm.enabled, wm.type, wm.position, wm.opacity, wm.scale,
+        )
+        return JSONResponse({"ok": True, "watermark": _watermark_dict(config)})
+
+    @app.post("/api/watermark/upload")
+    async def watermark_upload(request: Request) -> JSONResponse:
+        payload = await _read_optional_json(request)
+        filename = str(payload.get("filename") or "watermark.png").strip()
+        encoded = str(payload.get("content_base64") or "")
+        if "," in encoded and encoded.split(",", 1)[0].startswith("data:"):
+            encoded = encoded.split(",", 1)[1]
+        suffix = Path(filename).suffix.lower()
+        if suffix not in _WATERMARK_IMAGE_SUFFIXES:
+            raise HTTPException(400, "Chi ho tro logo .png/.jpg/.jpeg/.webp/.svg.")
+        try:
+            raw = base64.b64decode(encoded, validate=True)
+        except Exception as exc:
+            raise HTTPException(400, "File logo base64 khong hop le.") from exc
+        if not raw or len(raw) > 3 * 1024 * 1024:
+            raise HTTPException(400, "File logo rong hoac qua 3MB.")
+        if suffix == ".svg":
+            if b"<svg" not in raw.lower():
+                raise HTTPException(400, "File SVG khong hop le.")
+        else:
+            try:
+                from io import BytesIO
+                from PIL import Image
+                img = Image.open(BytesIO(raw))
+                img.verify()
+            except Exception as exc:
+                raise HTTPException(400, f"Anh logo khong hop le: {exc}") from exc
+        WATERMARK_ASSETS_DIR.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256(raw).hexdigest()[:12]
+        safe_name = f"watermark_{digest}{suffix}"
+        target = WATERMARK_ASSETS_DIR / safe_name
+        target.write_bytes(raw)
+        return JSONResponse({
+            "ok": True,
+            "name": safe_name,
+            "path": f"assets/{safe_name}",
+            "url": f"/api/watermark/asset/{safe_name}",
+        })
+
+    @app.get("/api/watermark/asset/{filename}")
+    def watermark_asset(filename: str) -> Response:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", filename or ""):
+            raise HTTPException(400, "Ten asset khong hop le.")
+        path = (WATERMARK_ASSETS_DIR / filename).resolve()
+        if WATERMARK_ASSETS_DIR.resolve() not in path.parents or not path.is_file():
+            raise HTTPException(404, "Khong tim thay asset watermark.")
+        suffix = path.suffix.lower()
+        if suffix not in _WATERMARK_IMAGE_SUFFIXES:
+            raise HTTPException(404, "Khong tim thay asset watermark.")
+        media = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".webp": "image/webp", ".svg": "image/svg+xml"}[suffix]
+        return FileResponse(
+            path,
+            media_type=media,
+            headers={
+                "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+                "X-Content-Type-Options": "nosniff",
+                "Cache-Control": "private, max-age=3600",
+            },
+        )
 
     @app.get("/api/videos")
     def videos(status: str = "all", q: str = "", sort: str = "stt") -> JSONResponse:

@@ -214,6 +214,22 @@ editor:
   ffmpeg_path: "ffmpeg"
   ffprobe_path: "ffprobe"
 
+watermark:
+  enabled: true
+  type: "image"                 # image | svg | text
+  image_path: "assets/watermark.png"
+  position: "bottom_right"             # top_left|top_center|top_right|center|bottom_left|bottom_center|bottom_right
+  opacity: 0.75
+  scale: 0.12                    # ty le chieu rong watermark so voi frame (giu aspect ratio)
+  margin_percent: 3             # safe frame margin theo % canh ngan
+  start_seconds: 0
+  end_seconds: null             # null = hien thi toan bo video
+  text: "cn2yt"                 # fallback text neu thieu logo/khong ho tro SVG
+  font_path: ""
+  text_color: "#FFFFFF"
+  crf: 18
+  preset: "veryfast"
+
 localize:
   provider: "tokenrouter"           # tokenrouter | google | openai | auto | none
   fallback_providers: ["google", "none"]

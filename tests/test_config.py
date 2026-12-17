@@ -19,6 +19,70 @@ def test_load_example_config() -> None:
     assert config.youtube.dry_run is True
     assert config.legal.require_license is True
     assert config.state.db_path.name == "state.sqlite3"
+    assert config.watermark.enabled is True
+    assert config.watermark.type == "image"
+    assert config.watermark.position == "bottom_right"
+    assert config.watermark.image_path == PROJECT_ROOT / "assets" / "watermark.png"
+    assert config.watermark.image_path.is_file()
+    assert config.watermark.end_seconds is None
+
+
+def test_watermark_config_parsing_and_validation() -> None:
+    raw = minimal_raw()
+    raw["watermark"] = {
+        "enabled": True,
+        "type": "image",
+        "image_path": "assets/watermark.png",
+        "position": "top_right",
+        "opacity": 0.65,
+        "scale": 0.16,
+        "margin_percent": 4,
+        "start_seconds": 1.5,
+        "end_seconds": 9,
+        "text": "",
+        "font_path": "",
+        "text_color": "#ABCDEF",
+        "crf": 20,
+        "preset": "fast",
+    }
+    config = Config.from_dict(raw)
+    wm = config.watermark
+    assert wm.enabled is True
+    assert wm.image_path == PROJECT_ROOT / "assets" / "watermark.png"
+    assert wm.font_path is None
+    assert wm.position == "top_right"
+    assert wm.opacity == 0.65
+    assert wm.scale == 0.16
+    assert wm.margin_percent == 4.0
+    assert wm.start_seconds == 1.5
+    assert wm.end_seconds == 9.0
+    assert wm.text == ""
+    assert wm.crf == 20
+    assert wm.preset == "fast"
+
+    raw_none = minimal_raw()
+    raw_none["watermark"] = {"enabled": False, "end_seconds": None}
+    wm_none = Config.from_dict(raw_none).watermark
+    assert wm_none.enabled is False
+    assert wm_none.end_seconds is None
+    assert wm_none.text == "cn2yt"
+
+    invalid_patches = [
+        {"position": "middle_left"},
+        {"type": "video"},
+        {"opacity": 1.2},
+        {"scale": 0},
+        {"margin_percent": 50},
+        {"start_seconds": -1},
+        {"end_seconds": 2, "start_seconds": 2},
+        {"crf": 52},
+        {"preset": "  "},
+    ]
+    for patch in invalid_patches:
+        invalid_raw = minimal_raw()
+        invalid_raw["watermark"] = patch
+        with pytest.raises(ConfigError):
+            Config.from_dict(invalid_raw)
 
 
 def test_env_interpolation(monkeypatch: pytest.MonkeyPatch) -> None:

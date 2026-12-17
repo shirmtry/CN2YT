@@ -30,7 +30,7 @@ Hệ thống chạy nền (CLI/daemon/dashboard) tự động:
 
 ```
 Discovery -> Downloader -> Editor (FFmpeg) -> Subtitles (OCR/mask/translate/burn)
-          -> Dubbing (TTS) -> License Gate -> Uploader (YouTube)
+          -> Dubbing (TTS) -> Watermark (logo/text + visual QA) -> License Gate -> Uploader (YouTube)
                     |                 |
                     +---- State DB (SQLite, chống trùng, audit) ----+
 ```
@@ -41,6 +41,7 @@ Discovery -> Downloader -> Editor (FFmpeg) -> Subtitles (OCR/mask/translate/burn
 - `cn2yt/subtitles.py` - OCR hardsub, lọc nhiễu, mask mềm, dịch có memory, burn ASS, verify sau burn.
 - `cn2yt/rerun.py` - pipeline rerun phụ đề an toàn cho video đã có trong final.
 - `cn2yt/dubbing.py`, `cn2yt/gender_detection.py` - TTS, re-align, xử lý audio.
+- `cn2yt/watermark.py` - burn logo/text watermark bằng FFmpeg, QA khung hình và kiểm tra audio/duration.
 - `cn2yt/localizer.py` - dịch + hashtag + giới hạn ký tự YouTube.
 - `cn2yt/link_parser.py` - parse input thông minh (URL/ID/bảng/log).
 - `cn2yt/license_gate.py` - kiểm tra license/uploader trước khi đăng.
@@ -166,6 +167,7 @@ File mẫu đầy đủ: `config/config.example.yaml`. Các mục chính:
 - `editor`: pad/crop/none, 1920x1080, fps, speed, loudnorm, delogo, crf/preset, max_duration_seconds.
 - `subtitles`: OCR, mask, burn, verify (chi tiết bên dưới).
 - `dubbing`: provider, voice_map, audio_mode, phrase_merge, retry/cache TTS.
+- `watermark`: logo/text, vị trí, opacity, scale, safe margin, khung thời gian, CRF/preset.
 - `localize` / `youtube`: provider dịch, tokenrouter, OAuth, upload, dry_run, daily_upload_limit.
 - `legal`: require_license, allowlist license/uploader.
 - `cleanup`: chính sách xóa file trung gian, giữ final, keep_debug_files, numbered_final, retention_days.
@@ -225,6 +227,34 @@ subtitles:
   ass_shadow: 0
   ass_margin_v: 40
 ```
+
+### Cấu hình watermark thương hiệu
+
+Watermark là **bước cuối của pipeline edit**, chạy sau hardsub và dubbing, trước khi upload/cleanup. Logo được burn trực tiếp vào video cuối nên có trong `data/final/.../edited.mp4` và `youtube_metadata.json` (trường `watermark`). Video Ready cũ **không bị reprocess tự động**; cấu hình mới chỉ áp dụng cho lần render tiếp theo.
+
+```yaml
+watermark:
+  enabled: true
+  type: "image"                 # image | svg | text
+  image_path: "assets/watermark.png"
+  position: "bottom_right"      # khuyến nghị top_right/top_left nếu phụ đề nằm dưới
+  opacity: 0.75                 # 0..1
+  scale: 0.12                   # tỷ lệ chiều rộng watermark so với frame, giữ aspect ratio
+  margin_percent: 3             # safe-frame margin theo % cạnh ngắn
+  start_seconds: 0
+  end_seconds: null             # null = hiển thị toàn bộ video
+  text: "cn2yt"                 # fallback khi thiếu logo hoặc SVG không rasterize được
+  font_path: ""
+  text_color: "#FFFFFF"
+  crf: 18
+  preset: "veryfast"
+```
+
+- `type: image` hỗ trợ PNG trong suốt, JPG, JPEG, WebP; `type: text` tự render chữ bằng Pillow (dùng `font_path` hoặc font hệ thống); `type: svg` cần `cairosvg` để rasterize an toàn.
+- Nếu logo thiếu/hỏng hoặc SVG không hỗ trợ, engine dùng `text` fallback nếu `text` không rỗng; nếu tắt fallback (`text: ""`) thì video chuyển `failed` với reason `failed_watermark`.
+- Chọn `top_right`/`top_left` nếu phụ đề nằm dưới để không che chữ; `scale` và `margin_percent` luôn được kẹp trong safe frame, giữ đúng tỷ lệ cho cả video ngang và dọc.
+- Trước khi chuyển Ready, output được kiểm tra: giữ nguyên resolution/duration/audio stream, FFprobe hợp lệ, full decode thành công, và **visual QA** so sánh frame đầu/giữa/cuối giữa input/output (vùng watermark phải thay đổi rõ, ngoài vùng watermark gần như không đổi). QA fail => không ghi đè output, state `failed_watermark`.
+- Dashboard có nút **Watermark** để bật/tắt, upload logo, chọn vị trí, opacity, scale, margin, thời gian hiển thị, text fallback và xem preview trực tiếp; lưu cấu hình sẽ chỉ ghi lại block `watermark:` trong `config/config.yaml`.
 
 ---
 
@@ -395,6 +425,7 @@ Giao diện gồm:
 - Grid card hiển thị thumbnail, STT/ID, trạng thái, thời lượng, provider/voice/mask; mở modal xem video và chi tiết metadata.
 - Modal **Thêm video**: dán text/URL/ID/dòng bảng; bấm **Phân tích** để xem trước entries, cảnh báo trùng, dòng invalid; chọn **Thêm và chạy** hoặc **Thêm không chạy**.
 - Nút mở thư mục final trên máy và rerun mask cho video.
+- Nút **Watermark**: cấu hình logo/text, vị trí, opacity, kích thước, margin, khung thời gian và preview trước khi render video mới.
 
 ### API chính
 
@@ -413,6 +444,10 @@ Giao diện gồm:
 | POST | `/api/run` | Chạy pipeline cho `url`/`text`/`video_ids`/`urls`/`urls_file`; JSON phải là object, `urls` phải là mảng |
 | POST | `/api/videos/{video_id}/rerun-mask?reextract=` | Rerun mask bằng segments cũ hoặc OCR lại; thiếu video gốc sạch trả 400; có khóa chống chạy đồng thời (409) |
 | POST | `/api/videos/{video_id}/open-folder` | Mở thư mục final (Windows/macOS/Linux) |
+| GET | `/api/watermark` | Cấu hình watermark hiện tại + danh sách logo trong `assets/` |
+| POST | `/api/watermark/settings` | Cập nhật block `watermark:` trong file config (giữ nguyên các section khác) và áp dụng cho lần render mới |
+| POST | `/api/watermark/upload` | Upload logo base64 (`png/jpg/jpeg/webp/svg`, tối đa 3MB) vào `assets/watermark_<hash>.<ext>` |
+| GET | `/api/watermark/asset/{filename}` | Trả asset watermark (chỉ file ảnh trong `assets/`, có CSP sandbox) |
 | GET | `/api/status/{run_id}` | Tiến độ job nền (`status`, `progress`, `items`, `detail`) |
 
 Dashboard bind `127.0.0.1` mặc định, **không có auth** - chỉ dùng local, không public ra Internet. Giới hạn paste `MAX_PASTE_CHARS=200000`; API trả 400 cho filter/sort/JSON không hợp lệ và 409 cho xung đột trùng/đang chạy.
@@ -522,6 +557,9 @@ Thứ tự: `yt-dlp` (cookie browser/file) -> `DouyinSolver` -> `avd`. Nếu t�
 | Mask còn chữ Trung | Tăng `mask_bbox_padding_px`, kiểm tra `mask_from_ocr_bbox`, xem `post_burn_check.remaining_cjk` |
 | Mask quá to/che nền | Giảm padding/feather, dùng `box_blur_feather`, tránh `inpaint` nếu không cần |
 | Verify sau burn fail | Rerun lại bằng `rerun-subtitles`/`rerun-mask?reextract=true`; output cũ được giữ nếu rerun fail |
+| `failed_watermark` | Kiểm tra logo tồn tại/không trong suốt hoàn toàn, `text` fallback, `position`, `opacity`, `scale` và khung `start_seconds/end_seconds`; xem log QA và `youtube_metadata.json`; video không được chuyển Ready |
+| Logo watermark quá nhỏ/che phụ đề | Tăng/giảm `scale`, đổi `position` sang `top_right`/`top_left`, tăng `margin_percent`; cấu hình chỉ áp dụng cho render mới |
+| SVG watermark báo không hỗ trợ | Cài `cairosvg` hoặc dùng PNG trong suốt / text fallback |
 | Dashboard trả 409 | Video đang có job khác hoặc đã tồn tại trong hàng đợi; chờ job xong hoặc bỏ `run` |
 | Dashboard trả 400 | Kiểm tra `status/sort/q` hoặc JSON payload (`urls` phải là mảng) |
 | FFmpeg lỗi filter | Chạy `probe`, kiểm tra `delogo` trong khung hình; thử `editor.mode: none` |
@@ -538,6 +576,7 @@ Thứ tự: `yt-dlp` (cookie browser/file) -> `DouyinSolver` -> `avd`. Nếu t�
 - OCR phụ thuộc chất lượng hình/clip; chữ cách điệu, watermark động, phụ đề nhiều lớp có thể cần chỉnh cấu hình hoặc rerun.
 - Mask dạng hình chữ nhật theo bbox nên có thể che một phần nền lân cận; `inpaint` tốn thời gian và không phải lúc nào cũng mượt.
 - `delogo` cần tọa độ thủ công; không tự phát hiện watermark.
+- Watermark thương hiệu là overlay logo/text tĩnh (không hỗ trợ SVG động/hoạt ảnh); SVG cần `cairosvg`; bước burn re-encode video bằng libx264 nên dung lượng có thể thay đổi; video Ready cũ không tự động được gắn watermark.
 - Scale/pad/speed/delogo/mask không đảm bảo vượt qua Reused Content Policy.
 - Dry-run mặc định: URL mode luôn dry-run trừ khi có cả `--live` và `youtube.dry_run=false`.
 - STT 11 trong bộ test hiện bị chặn tải nguồn gốc (`datacenter_ip_walled` + DPAPI cookie), nên chưa thể rerun mask mềm.
@@ -560,6 +599,7 @@ TOOL/
 │  ├─ subtitles.py        # OCR, lọc nhiễu, mask mềm, dịch, burn, verify
 │  ├─ rerun.py            # pipeline rerun phụ đề an toàn
 │  ├─ dubbing.py          # TTS + audio mixing
+│  ├─ watermark.py        # burn logo/text watermark + visual QA
 │  ├─ link_parser.py      # input thông minh
 │  ├─ localizer.py        # dịch + hashtag
 │  ├─ dashboard.py        # FastAPI API + media
@@ -569,6 +609,8 @@ TOOL/
 │  ├─ license_gate.py     # kiểm tra giấy phép
 │  ├─ state.py            # SQLite state (audit, backoff)
 │  └─ ...
+├─ assets/
+│  └─ watermark.png       # logo watermark mặc định (PNG trong suốt)
 ├─ config/
 │  ├─ config.example.yaml
 │  └─ config.yaml         # tạo bởi `init` (KHÔNG commit)
@@ -596,4 +638,4 @@ TOOL/
 .\.venv\Scripts\python.exe -m cn2yt doctor
 ```
 
-Bộ test bao gồm: config/env interpolation, state/backoff/approve, FFmpeg filter plan, hashtag sanitize, license gate, discovery URL parsing, YouTube probe/error classification/BOT_CHECK/redaction, downloader fail-fast, CLI probe/run dry-run/live guard, batch parser/dedupe/resume/stop-on-error, cleanup policy/final metadata/dry-run/retention, TokenRouter request/rate-limit/retry/batch/fallback/truncate/redaction, Douyin strategy fallback/status, parser input thông minh (URL/modal_id/bảng CSV), OCR mask (bbox mapping, lọc scene text, hardsub song ngữ, temporal, feather màu/grayscale, cảnh báo thẩm mỹ, merge duration), dashboard API (enqueue trùng, khóa đồng thời, filter/sort/search, processing), rerun an toàn (license, memory dịch, timeline, giữ output khi thiếu text bắt buộc), và pipeline đầy đủ với thành phần giả.
+Bộ test bao gồm: config/env interpolation, state/backoff/approve, FFmpeg filter plan, hashtag sanitize, license gate, discovery URL parsing, YouTube probe/error classification/BOT_CHECK/redaction, downloader fail-fast, CLI probe/run dry-run/live guard, batch parser/dedupe/resume/stop-on-error, cleanup policy/final metadata/dry-run/retention, TokenRouter request/rate-limit/retry/batch/fallback/truncate/redaction, Douyin strategy fallback/status, parser input thông minh (URL/modal_id/bảng CSV), OCR mask (bbox mapping, lọc scene text, hardsub song ngữ, temporal, feather màu/grayscale, cảnh báo thẩm mỹ, merge duration), dashboard API (enqueue trùng, khóa đồng thời, filter/sort/search, processing, watermark settings/upload/preview), rerun an toàn (license, memory dịch, timeline, giữ output khi thiếu text bắt buộc), watermark (PNG trong suốt, fallback text/SVG, disabled no-op, QA phát hiện overlay vô hình, giữ duration/resolution/audio, video ngang/dọc), và pipeline đầy đủ với thành phần giả.

@@ -38,6 +38,7 @@
       <span class="stat-pill blocked-failed"><span class="stat-dot"></span>Blocked/Failed <b id="stat-blocked-failed">–</b></span>
     </div>
     <div class="header-actions">
+      <button class="btn small" id="watermarkBtn" type="button" title="Cấu hình watermark thương hiệu">Watermark</button>
       <button class="btn small primary-soft" id="approveAllBtn" type="button" hidden title="Approve tất cả video đang chờ license">Approve all waiting</button>
       <span class="server-status" id="serverStatus" title="Trạng thái kết nối API">
         <span class="server-dot"></span><span id="serverText">Online</span>
@@ -311,6 +312,58 @@
       <div class="modal-actions approve-actions">
         <button class="btn" type="button" data-close="approveAllModal">Hủy</button>
         <button class="btn primary" id="approveAllConfirmBtn" type="button" disabled>Approve tất cả &amp; Chạy ngay</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="watermarkModal" role="dialog" aria-modal="true" aria-labelledby="watermarkTitle">
+  <div class="modal narrow">
+    <div class="modal-head">
+      <div class="modal-title-wrap">
+        <h3 id="watermarkTitle">Cấu hình Watermark thương hiệu</h3>
+        <div class="modal-sub">Áp dụng khi render video mới (không reprocess video Ready cũ)</div>
+      </div>
+      <div class="modal-head-actions">
+        <button class="icon-btn small" data-close="watermarkModal" type="button" title="Đóng" aria-label="Đóng">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+        </button>
+      </div>
+    </div>
+    <div class="modal-body">
+      <div class="wm-layout">
+        <div class="wm-form">
+          <label class="approve-check" for="wmEnabled"><input type="checkbox" id="wmEnabled"><span>Bật watermark khi render video mới</span></label>
+          <div class="wm-row"><label for="wmType">Loại</label>
+            <select class="select-control" id="wmType"><option value="image">Ảnh PNG/JPG</option><option value="svg">SVG (nếu hỗ trợ)</option><option value="text">Text fallback</option></select>
+          </div>
+          <div class="wm-row"><label for="wmAsset">Logo có sẵn</label>
+            <select class="select-control" id="wmAsset"></select>
+          </div>
+          <div class="wm-row"><label for="wmFileInput">Upload logo</label>
+            <input type="file" id="wmFileInput" accept=".png,.jpg,.jpeg,.webp,.svg"><button class="btn small" id="wmUploadBtn" type="button">Upload logo</button>
+          </div>
+          <div class="wm-row"><label for="wmText">Text fallback</label><input class="input" id="wmText" type="text" maxlength="60" placeholder="cn2yt"></div>
+          <div class="wm-row"><label for="wmPosition">Vị trí</label>
+            <select class="select-control" id="wmPosition"><option value="top_left">top_left</option><option value="top_center">top_center</option><option value="top_right">top_right</option><option value="center">center</option><option value="bottom_left">bottom_left</option><option value="bottom_center">bottom_center</option><option value="bottom_right">bottom_right</option></select>
+          </div>
+          <div class="wm-row"><label for="wmOpacity">Độ mờ <span id="wmOpacityVal">0.75</span></label><input type="range" id="wmOpacity" min="0" max="1" step="0.05" value="0.75"></div>
+          <div class="wm-row"><label for="wmScale">Kích thước <span id="wmScaleVal">0.12</span></label><input type="range" id="wmScale" min="0.02" max="0.5" step="0.01" value="0.12"></div>
+          <div class="wm-row"><label for="wmMargin">Margin (%)</label><input class="input" id="wmMargin" type="number" min="0" max="45" step="0.5" value="3"></div>
+          <div class="wm-row"><label for="wmStart">Bắt đầu (giây)</label><input class="input" id="wmStart" type="number" min="0" step="0.1" value="0"></div>
+          <div class="wm-row"><label for="wmEnd">Kết thúc (giây, trống = hết video)</label><input class="input" id="wmEnd" type="number" min="0" step="0.1" placeholder="null"></div>
+          <div class="modal-actions approve-actions">
+            <button class="btn" type="button" data-close="watermarkModal">Hủy</button>
+            <button class="btn primary" id="wmSaveBtn" type="button">Lưu cấu hình</button>
+          </div>
+        </div>
+        <div class="wm-preview-pane">
+          <div class="wm-preview-stage" id="wmPreviewStage">
+            <img id="wmPreviewBg" alt="">
+            <div class="wm-preview-overlay" id="wmPreviewOverlay"></div>
+          </div>
+          <div class="muted" style="font-size:11.5px">Preview trực tiếp vị trí/opacity/kích thước watermark</div>
+        </div>
       </div>
     </div>
   </div>

@@ -112,6 +112,7 @@ def build_youtube_metadata(
     source_info: dict[str, Any],
     subtitles: dict[str, Any] | None = None,
     dubbing: dict[str, Any] | None = None,
+    watermark: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     youtube = getattr(config, "youtube", None)
     category_id = str(
@@ -198,6 +199,8 @@ def build_youtube_metadata(
         payload["subtitles"] = subtitles
     if dubbing is not None:
         payload["dubbing"] = dubbing
+    if watermark is not None:
+        payload["watermark"] = watermark
     return payload
 
 
@@ -358,6 +361,7 @@ def cleanup_video(
     upload_result: UploadResult | dict[str, Any] | None = None,
     subtitles: dict[str, Any] | None = None,
     dubbing: dict[str, Any] | None = None,
+    watermark: dict[str, Any] | None = None,
     dry_run: bool = False,
     retention_days: int | None = None,
 ) -> CleanupReport:
@@ -392,7 +396,7 @@ def cleanup_video(
         workdir / "youtube_metadata.json"
     )
     metadata_payload = (
-        build_youtube_metadata(metadata, config, source_info, subtitles, dubbing)
+        build_youtube_metadata(metadata, config, source_info, subtitles, dubbing, watermark)
         if metadata is not None
         else existing_metadata
     )

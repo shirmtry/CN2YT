@@ -113,6 +113,12 @@ _REASON_META: dict[str, dict[str, Any]] = {
         "can_approve": False,
         "can_retry_download": False,
     },
+    "failed_watermark": {
+        "reason_message": "Render hoặc QA watermark thất bại — video không được chuyển ready.",
+        "action_hint": "rerun",
+        "can_approve": False,
+        "can_retry_download": False,
+    },
 }
 
 _DOWNLOAD_HTTP_RE = re.compile(

@@ -644,3 +644,103 @@ def test_pipeline_partial_dubbing_is_not_marked_ready(tmp_path: Path, monkeypatc
         assert pipeline.uploader.calls == []
     finally:
         pipeline.close()
+
+
+def test_pipeline_applies_watermark_after_dubbing_before_upload(tmp_path: Path, monkeypatch) -> None:
+    pipeline = build_pipeline(tmp_path, dry_run=True)
+    pipeline.config.subtitles.enabled = True
+    pipeline.config.dubbing.enabled = True
+    pipeline.config.watermark.enabled = True
+    pipeline.config.watermark.type = "text"
+    pipeline.config.watermark.position = "top_right"
+    candidate = make_candidate("BV1wmok")
+    from cn2yt.dubbing import DubbingReport
+    from cn2yt.subtitles import SubtitleOutcome, SubtitleSegment
+
+    segment = SubtitleSegment(0, 1000, "你好", "Xin chào")
+    calls: list[tuple[Path, Path]] = []
+
+    def fake_subtitles(video_path, workdir, config, localizer, **kwargs):
+        output = Path(workdir) / "edited_translated.mp4"
+        output.write_bytes(b"vi-video")
+        return SubtitleOutcome(
+            str(output),
+            {"mode": "hardsub_ocr", "segments_count": 1, "translation_status": "ok"},
+            [segment],
+        )
+
+    def fake_dub(video_path, segments, config, **kwargs):
+        output = Path(kwargs["output_path"])
+        output.write_bytes(b"dubbed-video")
+        return DubbingReport(
+            provider_used="edge",
+            status="ok",
+            audio_mode="duck",
+            voice="vi-VN-NamMinhNeural",
+            segments_count=1,
+            output=str(output),
+        )
+
+    def fake_watermark(input_video, output_video, cfg, **kwargs):
+        calls.append((Path(input_video), Path(output_video)))
+        output = Path(output_video)
+        output.write_bytes(b"watermarked-video")
+        return {
+            "enabled": True,
+            "applied": True,
+            "type": "text",
+            "source_kind": "text",
+            "position": "top_right",
+            "output_path": str(output),
+            "qa": {"ok": True, "samples": []},
+        }
+
+    monkeypatch.setattr("cn2yt.orchestrator.process_video_subtitles", fake_subtitles)
+    monkeypatch.setattr("cn2yt.orchestrator.dub_video", fake_dub)
+    monkeypatch.setattr("cn2yt.orchestrator.apply_watermark", fake_watermark)
+    try:
+        pipeline.state.add_candidate(candidate)
+        assert pipeline.process(candidate.key) == "ready"
+        assert len(calls) == 1
+        assert calls[0][0].name == "edited_translated_dubbed_vi.mp4"
+        assert calls[0][1].name == "edited_translated_dubbed_vi_wm.mp4"
+        uploaded_path = pipeline.uploader.calls[0][1]  # type: ignore[attr-defined]
+        assert Path(uploaded_path).name == "edited_translated_dubbed_vi_wm.mp4"
+        row = pipeline.state.get(candidate.key)
+        assert row is not None
+        assert row["status"] == STATUS_READY
+        assert row["edited_path"] == str(calls[0][1])
+        assert row["meta"]["watermark"]["applied"] is True
+        assert row["meta"]["watermark"]["output_path"] == str(calls[0][1])
+        assert row["meta"]["watermark"]["qa"]["ok"] is True
+    finally:
+        pipeline.close()
+
+
+def test_pipeline_watermark_failure_not_ready_and_skips_upload(tmp_path: Path, monkeypatch) -> None:
+    from cn2yt.errors import WatermarkError
+
+    pipeline = build_pipeline(tmp_path, dry_run=True)
+    pipeline.config.subtitles.enabled = False
+    pipeline.config.dubbing.enabled = False
+    pipeline.config.watermark.enabled = True
+    pipeline.config.watermark.type = "image"
+    candidate = make_candidate("BV1wmfail")
+
+    def fail_watermark(input_video, output_video, cfg, **kwargs):
+        raise WatermarkError("Watermark visual QA that bai")
+
+    monkeypatch.setattr("cn2yt.orchestrator.apply_watermark", fail_watermark)
+    try:
+        pipeline.state.add_candidate(candidate)
+        assert pipeline.process(candidate.key) == "failed"
+        row = pipeline.state.get(candidate.key)
+        assert row is not None
+        assert row["status"] == "failed"
+        assert row["meta"]["status_info"]["reason_code"] == "failed_watermark"
+        assert row["meta"]["watermark"]["enabled"] is True
+        assert row["meta"]["watermark"]["applied"] is False
+        assert "visual QA" in row["meta"]["watermark"]["error"]
+        assert pipeline.uploader.calls == []
+    finally:
+        pipeline.close()

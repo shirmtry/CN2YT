@@ -22,9 +22,10 @@ from .douyin import normalize_douyin_url
 from .downloader import Downloader
 from .dubbing import DubbingError, dub_video
 from .editor import Editor
-from .errors import DownloadBlockedError, DownloadError, UploadError
+from .errors import DownloadBlockedError, DownloadError, UploadError, WatermarkError
 from .license_gate import evaluate_license
 from .localizer import Localizer, sanitize_youtube_text
+from .watermark import apply_watermark
 from .models import (
     BLOCKED_STATUSES,
     STATUS_BLOCKED_LICENSE,
@@ -673,6 +674,7 @@ class Pipeline:
                 candidate, edited_path, workdir, meta
             )
             edited_path = self._ensure_dubbing(candidate, edited_path, workdir, meta)
+            edited_path = self._ensure_watermark(candidate, edited_path, workdir, meta)
             localization = self._ensure_localized(
                 row, candidate, info, decision.license_label, meta, edited_path
             )
@@ -793,6 +795,15 @@ class Pipeline:
                 retryable=getattr(exc, "retryable", True),
                 reason_code=getattr(exc, "reason_code", "") or None,
                 attempts=getattr(exc, "attempts", None),
+            )
+            return "failed"
+        except WatermarkError as exc:
+            self.log.error("Watermark %s that bai: %s", video_key, exc)
+            self.state.fail(
+                video_key,
+                f"watermark: {exc}",
+                retryable=True,
+                reason_code="failed_watermark",
             )
             return "failed"
         except Exception as exc:
@@ -1183,6 +1194,57 @@ class Pipeline:
         self.state.update(candidate.key, meta=meta)
         return edited_path
 
+    def _ensure_watermark(
+        self,
+        candidate: Candidate,
+        edited_path: str,
+        workdir: Path,
+        meta: dict[str, Any],
+    ) -> str:
+        wm_cfg = self.config.watermark
+        if not wm_cfg.enabled:
+            meta["watermark"] = {"enabled": False, "applied": False}
+            return edited_path
+        existing = meta.get("watermark")
+        if (
+            isinstance(existing, dict)
+            and existing.get("applied")
+            and existing.get("output_path")
+            and Path(str(existing["output_path"])).is_file()
+        ):
+            self.log.info("Dung lai video da watermark: %s", existing["output_path"])
+            return str(existing["output_path"])
+        source = Path(edited_path)
+        output = source.with_name(source.stem + "_wm.mp4")
+        self.log.info("Bat dau render watermark: %s -> %s", source, output)
+        try:
+            report = apply_watermark(
+                source,
+                output,
+                wm_cfg,
+                workdir=workdir,
+                logger=self.log,
+                ffmpeg_path=self.config.editor.ffmpeg_path,
+                ffprobe_path=self.config.editor.ffprobe_path,
+            )
+        except WatermarkError as exc:
+            self.log.error("Render watermark that bai: %s", exc)
+            meta["watermark"] = {
+                "enabled": True,
+                "applied": False,
+                "error": str(exc)[:500],
+            }
+            self.state.update(candidate.key, meta=meta)
+            raise
+        meta["watermark"] = {**report, "applied": True, "output_path": str(output)}
+        self.state.update(
+            candidate.key,
+            status=STATUS_EDITED,
+            edited_path=str(output),
+            meta=meta,
+        )
+        return str(output)
+
     def _ensure_localized(
         self,
         row: dict[str, Any],
@@ -1306,6 +1368,7 @@ class Pipeline:
             upload_result=upload_result,
             subtitles=meta.get("subtitles"),
             dubbing=meta.get("dubbing"),
+            watermark=meta.get("watermark"),
             dry_run=False,
         )
         self.cleanup_reports[candidate.key] = report

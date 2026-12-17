@@ -1030,6 +1030,141 @@ async function confirmApproveAll() {
   }
 }
 
+function wmAssetUrl(path) {
+  if (!path) return '';
+  if (String(path).startsWith('http://') || String(path).startsWith('https://') || String(path).startsWith('/')) return path;
+  const name = String(path).split(/[\\/]/).pop();
+  return '/api/watermark/asset/' + encodeURIComponent(name);
+}
+
+function updateWatermarkPreview() {
+  const enabled = $('wmEnabled').checked;
+  const type = $('wmType').value;
+  const opacity = Number($('wmOpacity').value || 0.75);
+  const scale = Number($('wmScale').value || 0.12);
+  const margin = Math.max(0, Math.min(45, Number($('wmMargin').value || 3)));
+  const position = $('wmPosition').value || 'bottom_right';
+  $('wmOpacityVal').textContent = Number(opacity).toFixed(2);
+  $('wmScaleVal').textContent = Number(scale).toFixed(2);
+  const bg = $('wmPreviewBg');
+  const sampleVideo = state.videos.find((v) => hasVideoFile(v));
+  bg.src = sampleVideo ? thumbUrl(sampleVideo) : '';
+  bg.style.display = sampleVideo ? 'block' : 'none';
+  const overlay = $('wmPreviewOverlay');
+  overlay.className = 'wm-preview-overlay pos-' + position;
+  overlay.style.padding = Math.min(20, margin) + '%';
+  overlay.style.opacity = enabled ? String(opacity) : '0.25';
+  if (type === 'text') {
+    const text = $('wmText').value || 'cn2yt';
+    overlay.innerHTML = '<div class="wm-text" style="font-size:' + Math.max(12, Math.round(scale * 190)) + 'px">' + esc(text) + '</div>';
+    overlay.firstChild.style.width = 'auto';
+  } else {
+    let path = $('wmAsset').value || '';
+    if ($('wmType').value === 'svg') {
+      const svgOpt = Array.from($('wmAsset').options).find((o) => o.value.toLowerCase().endsWith('.svg'));
+      if (svgOpt) path = svgOpt.value;
+    }
+    const url = wmAssetUrl(path);
+    overlay.innerHTML = url
+      ? '<img src="' + esc(url) + '" style="width:' + Math.max(2, Math.min(100, scale * 100)) + '%" alt="">'
+      : '<div class="wm-text" style="font-size:18px">cn2yt</div>';
+  }
+}
+
+async function loadWatermarkSettings() {
+  try {
+    const data = await api('/api/watermark');
+    state.watermark = data;
+    $('wmEnabled').checked = Boolean(data.enabled);
+    $('wmType').value = data.type || 'image';
+    $('wmPosition').value = data.position || 'bottom_right';
+    $('wmOpacity').value = data.opacity !== undefined ? data.opacity : 0.75;
+    $('wmScale').value = data.scale !== undefined ? data.scale : 0.12;
+    $('wmMargin').value = data.margin_percent !== undefined ? data.margin_percent : 3;
+    $('wmStart').value = data.start_seconds !== undefined ? data.start_seconds : 0;
+    $('wmEnd').value = data.end_seconds !== null && data.end_seconds !== undefined ? data.end_seconds : '';
+    $('wmText').value = data.text || 'cn2yt';
+    const select = $('wmAsset');
+    select.innerHTML = '';
+    const assets = Array.isArray(data.assets) ? data.assets.slice() : [];
+    if (data.image_path && !assets.some((a) => a.path === data.image_path)) {
+      assets.unshift({ name: String(data.image_path).split('/').pop(), path: data.image_path, url: wmAssetUrl(data.image_path) });
+    }
+    assets.forEach((asset) => {
+      const opt = document.createElement('option');
+      opt.value = asset.path;
+      opt.textContent = asset.path + ' (' + asset.name + ')';
+      opt.dataset.url = asset.url;
+      select.appendChild(opt);
+    });
+    if (data.image_path) select.value = data.image_path;
+    updateWatermarkPreview();
+  } catch (e) {
+    toast('Không tải được cấu hình watermark: ' + e.message, 'bad');
+  }
+}
+
+async function openWatermarkModal() {
+  $('watermarkModal').classList.add('open');
+  await loadWatermarkSettings();
+}
+
+async function saveWatermarkSettings() {
+  const btn = $('wmSaveBtn');
+  const payload = {
+    enabled: $('wmEnabled').checked,
+    type: $('wmType').value,
+    image_path: $('wmAsset').value || '',
+    position: $('wmPosition').value,
+    opacity: Number($('wmOpacity').value),
+    scale: Number($('wmScale').value),
+    margin_percent: Number($('wmMargin').value),
+    start_seconds: Number($('wmStart').value || 0),
+    end_seconds: $('wmEnd').value === '' ? null : Number($('wmEnd').value),
+    text: $('wmText').value || 'cn2yt'
+  };
+  setButtonBusy(btn, true, 'Đang lưu...');
+  try {
+    const data = await api('/api/watermark/settings', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload)
+    });
+    state.watermark = data.watermark || payload;
+    toast('Đã lưu cấu hình watermark (áp dụng cho video render mới).', 'ok');
+    closeModal('watermarkModal');
+  } catch (e) {
+    toast('Lưu watermark lỗi: ' + e.message, 'bad');
+  } finally {
+    setButtonBusy(btn, false);
+  }
+}
+
+async function uploadWatermarkLogo() {
+  const input = $('wmFileInput');
+  const file = input.files && input.files[0];
+  if (!file) { toast('Hãy chọn file logo trước.', 'warn'); return; }
+  if (file.size > 3 * 1024 * 1024) { toast('Logo quá 3MB.', 'bad'); return; }
+  const reader = new FileReader();
+  reader.onload = async () => {
+    try {
+      const base64 = String(reader.result || '').split(',').pop();
+      const data = await api('/api/watermark/upload', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: file.name, content_base64: base64 })
+      });
+      const select = $('wmAsset');
+      const opt = document.createElement('option');
+      opt.value = data.path; opt.textContent = data.path + ' (' + data.name + ')'; opt.dataset.url = data.url;
+      select.appendChild(opt); select.value = data.path;
+      $('wmType').value = String(file.name).toLowerCase().endsWith('.svg') ? 'svg' : 'image';
+      updateWatermarkPreview();
+      toast('Đã upload logo watermark: ' + data.path, 'ok');
+    } catch (e) {
+      toast('Upload logo lỗi: ' + e.message, 'bad');
+    }
+  };
+  reader.readAsDataURL(file);
+}
+
 function bindEvents() {
   $('statusFilter').addEventListener('click', (event) => {
     const target = event.target.closest('.seg-btn');
@@ -1142,6 +1277,14 @@ function bindEvents() {
     $('approveAllConfirmBtn').disabled = !event.target.checked;
   });
   $('approveAllConfirmBtn').addEventListener('click', confirmApproveAll);
+  $('watermarkBtn').addEventListener('click', openWatermarkModal);
+  $('wmUploadBtn').addEventListener('click', () => $('wmFileInput').click());
+  $('wmFileInput').addEventListener('change', uploadWatermarkLogo);
+  $('wmSaveBtn').addEventListener('click', saveWatermarkSettings);
+  ['wmEnabled','wmType','wmAsset','wmText','wmPosition','wmOpacity','wmScale','wmMargin','wmStart','wmEnd'].forEach((id) => {
+    const el = $(id);
+    if (el) { el.addEventListener('input', updateWatermarkPreview); el.addEventListener('change', updateWatermarkPreview); }
+  });
 
   document.querySelectorAll('[data-close]').forEach((btn) => {
     btn.addEventListener('click', () => closeModal(btn.dataset.close));

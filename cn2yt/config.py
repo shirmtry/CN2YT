@@ -396,6 +396,57 @@ class EditorConfig:
         )
 
 
+WATERMARK_POSITIONS = (
+    "top_left",
+    "top_center",
+    "top_right",
+    "center",
+    "bottom_left",
+    "bottom_center",
+    "bottom_right",
+)
+
+
+@dataclass
+class WatermarkConfig:
+    enabled: bool = False
+    type: str = "image"
+    image_path: Path | None = None
+    position: str = "bottom_right"
+    opacity: float = 0.75
+    scale: float = 0.12
+    margin_percent: float = 3.0
+    start_seconds: float = 0.0
+    end_seconds: float | None = None
+    text: str = "cn2yt"
+    font_path: Path | None = None
+    text_color: str = "#FFFFFF"
+    crf: int = 18
+    preset: str = "veryfast"
+
+    def validate(self) -> None:
+        if self.type not in ("image", "svg", "text"):
+            raise ConfigError("watermark.type phai la image|svg|text.")
+        if self.position not in WATERMARK_POSITIONS:
+            raise ConfigError(
+                "watermark.position phai la top_left|top_center|top_right|center|bottom_left|bottom_center|bottom_right."
+            )
+        if not 0.0 <= self.opacity <= 1.0:
+            raise ConfigError("watermark.opacity phai trong khoang 0..1.")
+        if not 0.01 <= self.scale <= 1.0:
+            raise ConfigError("watermark.scale phai trong khoang 0.01..1.")
+        if not 0.0 <= self.margin_percent <= 45.0:
+            raise ConfigError("watermark.margin_percent phai trong khoang 0..45.")
+        if self.start_seconds < 0:
+            raise ConfigError("watermark.start_seconds phai >= 0.")
+        if self.end_seconds is not None and self.end_seconds <= self.start_seconds:
+            raise ConfigError("watermark.end_seconds phai > start_seconds hoac null.")
+        if not 0 <= self.crf <= 51:
+            raise ConfigError("watermark.crf phai trong khoang 0..51.")
+        if not self.preset.strip():
+            raise ConfigError("watermark.preset khong duoc rong.")
+
+
 @dataclass
 class OpenAIConfig:
     api_key_env: str = "OPENAI_API_KEY"
@@ -555,6 +606,7 @@ class Config:
     subtitles: SubtitlesConfig
     dubbing: DubbingConfig
     dashboard: DashboardConfig
+    watermark: WatermarkConfig = field(default_factory=WatermarkConfig)
 
     @classmethod
     def load(cls, path: str | os.PathLike[str] | None = None) -> "Config":
@@ -716,6 +768,28 @@ class Config:
             extra_args=[str(a) for a in _as_list(ed_raw.get("extra_args"))],
             ffmpeg_path=str(ed_raw.get("ffmpeg_path", "ffmpeg") or "ffmpeg"),
             ffprobe_path=str(ed_raw.get("ffprobe_path", "ffprobe") or "ffprobe"),
+        )
+
+        wm_raw = _section(raw, "watermark")
+        watermark = WatermarkConfig(
+            enabled=_as_bool(wm_raw.get("enabled"), False),
+            type=str(wm_raw.get("type", "image") or "image").lower().strip(),
+            image_path=resolve_path(wm_raw.get("image_path", "assets/watermark.png")),
+            position=str(wm_raw.get("position", "bottom_right") or "bottom_right").lower().strip(),
+            opacity=_as_float(wm_raw.get("opacity"), "watermark.opacity", 0.75),
+            scale=_as_float(wm_raw.get("scale"), "watermark.scale", 0.12),
+            margin_percent=_as_float(wm_raw.get("margin_percent"), "watermark.margin_percent", 3.0),
+            start_seconds=_as_float(wm_raw.get("start_seconds"), "watermark.start_seconds", 0.0),
+            end_seconds=(
+                None
+                if wm_raw.get("end_seconds") in (None, "")
+                else _as_float(wm_raw.get("end_seconds"), "watermark.end_seconds", 0.0)
+            ),
+            text=str(wm_raw.get("text", "cn2yt") if wm_raw.get("text") is not None else "cn2yt"),
+            font_path=resolve_path(wm_raw.get("font_path")),
+            text_color=str(wm_raw.get("text_color", "#FFFFFF") or "#FFFFFF"),
+            crf=_as_int(wm_raw.get("crf"), "watermark.crf", 18),
+            preset=str(wm_raw.get("preset", "veryfast") or "veryfast"),
         )
 
         loc_raw = dict(_section(raw, "localizer"))
@@ -1348,6 +1422,7 @@ class Config:
             subtitles=subtitles,
             dubbing=dubbing,
             dashboard=dashboard,
+            watermark=watermark,
         )
 
     def validate(self) -> None:
@@ -1380,6 +1455,7 @@ class Config:
             raise ConfigError(
                 "cleanup.mode phai la never|after_dry_run|after_success|manual_only."
             )
+        self.watermark.validate()
         if self.subtitles.mode not in ("hardsub", "softsub", "both", "auto"):
             raise ConfigError("subtitles.mode phai la hardsub|softsub|both|auto.")
         if self.subtitles.mask_mode not in (

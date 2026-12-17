@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import logging
 import time
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 
+import yaml
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from cn2yt.config import Config
 from cn2yt.dashboard import create_app, ensure_thumbnail
@@ -1253,3 +1258,245 @@ def test_dashboard_approve_all_excludes_demo_and_runs(tmp_path: Path, monkeypatc
     assert 'id="approveAllBtn"' in page
     assert 'id="approveAllModal"' in page
     assert 'id="approveAllConfirmCheck"' in page
+
+
+def _write_watermark_config(tmp_path: Path, *, include_watermark: bool = True) -> Path:
+    work = (tmp_path / "work").as_posix()
+    library = (tmp_path / "library").as_posix()
+    db = (tmp_path / "state.sqlite3").as_posix()
+    lines = [
+        "# keep this header comment",
+        "app:",
+        f'  workdir: "{work}"',
+        f'  library_dir: "{library}"',
+        "discovery:",
+        "  keywords:",
+        '    - "x"',
+        "state:",
+        f'  db_path: "{db}"',
+    ]
+    if include_watermark:
+        lines.extend(
+            [
+                "watermark:",
+                "  enabled: false",
+                "  type: image",
+                '  image_path: "assets/watermark.png"',
+                "  position: bottom_right",
+                "  opacity: 0.75",
+                "  scale: 0.12",
+                "  margin_percent: 3",
+                "  # keep this block comment",
+            ]
+        )
+    lines.extend(
+        [
+            "editor:",
+            "  crf: 20",
+            "dashboard:",
+            "  refresh_seconds: 7",
+        ]
+    )
+    path = tmp_path / "config.yaml"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def _png_bytes() -> bytes:
+    image = Image.new("RGBA", (64, 32), (0, 0, 0, 0))
+    image.putpixel((4, 4), (255, 0, 0, 200))
+    buffer = BytesIO()
+    image.save(buffer, "PNG")
+    return buffer.getvalue()
+
+
+def test_dashboard_watermark_get_and_settings_persist(tmp_path: Path) -> None:
+    config_path = _write_watermark_config(tmp_path)
+    config = Config.load(config_path)
+    client = _client(config)
+
+    initial = client.get("/api/watermark")
+    assert initial.status_code == 200
+    initial_payload = initial.json()
+    assert initial_payload["enabled"] is False
+    assert initial_payload["position"] == "bottom_right"
+    assert "top_right" in initial_payload["positions"]
+    assert any(asset["path"] == "assets/watermark.png" for asset in initial_payload["assets"])
+
+    payload = {
+        "enabled": True,
+        "type": "image",
+        "image_path": "assets/watermark.png",
+        "position": "top_right",
+        "opacity": 0.6,
+        "scale": 0.2,
+        "margin_percent": 4,
+        "start_seconds": 1.25,
+        "end_seconds": 12.5,
+        "text": "fallback",
+        "text_color": "#FFFFFF",
+        "crf": 20,
+        "preset": "fast",
+    }
+    response = client.post("/api/watermark/settings", json=payload)
+    assert response.status_code == 200
+    saved_payload = response.json()["watermark"]
+    assert saved_payload["enabled"] is True
+    assert saved_payload["position"] == "top_right"
+    assert saved_payload["opacity"] == 0.6
+    assert saved_payload["scale"] == 0.2
+    assert saved_payload["margin_percent"] == 4.0
+    assert saved_payload["start_seconds"] == 1.25
+    assert saved_payload["end_seconds"] == 12.5
+    assert saved_payload["image_path"] == "assets/watermark.png"
+    assert config.watermark.enabled is True
+    assert config.watermark.position == "top_right"
+
+    text = config_path.read_text(encoding="utf-8")
+    assert "# keep this header comment" in text
+    assert "refresh_seconds: 7" in text
+    saved_yaml = yaml.safe_load(text)
+    assert saved_yaml["discovery"]["keywords"] == ["x"]
+    assert saved_yaml["dashboard"]["refresh_seconds"] == 7
+    assert saved_yaml["watermark"]["enabled"] is True
+    assert saved_yaml["watermark"]["position"] == "top_right"
+    assert saved_yaml["watermark"]["opacity"] == 0.6
+    assert saved_yaml["watermark"]["end_seconds"] == 12.5
+    reloaded = Config.load(config_path)
+    assert reloaded.watermark.enabled is True
+    assert reloaded.watermark.position == "top_right"
+    assert reloaded.watermark.opacity == 0.6
+    assert reloaded.watermark.start_seconds == 1.25
+    assert reloaded.watermark.end_seconds == 12.5
+
+    previous_text = config_path.read_text(encoding="utf-8")
+    for invalid in (
+        {"opacity": 2},
+        {"position": "middle_left"},
+        {"start_seconds": 10, "end_seconds": 5},
+        {"crf": 99},
+    ):
+        bad = client.post("/api/watermark/settings", json=invalid)
+        assert bad.status_code == 400
+        assert config_path.read_text(encoding="utf-8") == previous_text
+        assert config.watermark.position == "top_right"
+        assert config.watermark.opacity == 0.6
+
+
+def test_dashboard_watermark_settings_appends_missing_block(tmp_path: Path) -> None:
+    config_path = _write_watermark_config(tmp_path, include_watermark=False)
+    config = Config.load(config_path)
+    client = _client(config)
+    response = client.post(
+        "/api/watermark/settings",
+        json={"enabled": True, "type": "text", "text": "brand", "position": "top_left"},
+    )
+    assert response.status_code == 200
+    raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    assert raw["watermark"]["enabled"] is True
+    assert raw["watermark"]["type"] == "text"
+    assert raw["watermark"]["position"] == "top_left"
+    assert raw["editor"]["crf"] == 20
+    reloaded = Config.load(config_path)
+    assert reloaded.watermark.enabled is True
+    assert reloaded.watermark.type == "text"
+    assert reloaded.watermark.position == "top_left"
+
+
+def test_dashboard_watermark_upload_and_asset_serving(tmp_path: Path, monkeypatch) -> None:
+    assets_dir = tmp_path / "assets"
+    monkeypatch.setattr("cn2yt.dashboard.WATERMARK_ASSETS_DIR", assets_dir)
+    config = make_config(tmp_path)
+    client = _client(config)
+
+    raw = _png_bytes()
+    encoded = base64.b64encode(raw).decode("ascii")
+    response = client.post(
+        "/api/watermark/upload",
+        json={"filename": "My Logo.PNG", "content_base64": "data:image/png;base64," + encoded},
+    )
+    assert response.status_code == 200
+    uploaded = response.json()
+    expected_name = f"watermark_{hashlib.sha256(raw).hexdigest()[:12]}.png"
+    assert uploaded["name"] == expected_name
+    assert uploaded["path"] == f"assets/{expected_name}"
+    assert uploaded["url"] == f"/api/watermark/asset/{expected_name}"
+    assert (assets_dir / expected_name).read_bytes() == raw
+
+    served = client.get(f"/api/watermark/asset/{expected_name}")
+    assert served.status_code == 200
+    assert served.content == raw
+    assert served.headers["content-type"].startswith("image/png")
+    assert "default-src 'none'" in served.headers["content-security-policy"]
+    assert "sandbox" in served.headers["content-security-policy"]
+    assert served.headers["x-content-type-options"] == "nosniff"
+
+    svg = b'<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10"/></svg>'
+    svg_response = client.post(
+        "/api/watermark/upload",
+        json={"filename": "brand.svg", "content_base64": base64.b64encode(svg).decode("ascii")},
+    )
+    assert svg_response.status_code == 200
+    svg_name = svg_response.json()["name"]
+    served_svg = client.get(f"/api/watermark/asset/{svg_name}")
+    assert served_svg.status_code == 200
+    assert served_svg.content == svg
+    assert served_svg.headers["content-type"].startswith("image/svg+xml")
+    assert "default-src 'none'" in served_svg.headers["content-security-policy"]
+
+    (assets_dir / "notes.txt").write_text("not an asset", encoding="utf-8")
+    assert client.get("/api/watermark/asset/notes.txt").status_code == 404
+    assert client.get("/api/watermark/asset/missing.png").status_code == 404
+    assert client.get("/api/watermark/asset/..%2Fconfig.yaml").status_code == 404
+
+    invalid_uploads = [
+        {"filename": "logo.gif", "content_base64": base64.b64encode(b"GIF89a").decode("ascii")},
+        {"filename": "logo.png", "content_base64": "not-base64!"},
+        {"filename": "logo.png", "content_base64": base64.b64encode(b"not an image").decode("ascii")},
+        {"filename": "logo.svg", "content_base64": base64.b64encode(b"<html>no svg</html>").decode("ascii")},
+        {"filename": "empty.png", "content_base64": ""},
+    ]
+    for payload in invalid_uploads:
+        bad = client.post("/api/watermark/upload", json=payload)
+        assert bad.status_code == 400, payload["filename"]
+
+    oversized = base64.b64encode(b"0" * (3 * 1024 * 1024 + 1)).decode("ascii")
+    too_big = client.post("/api/watermark/upload", json={"filename": "big.png", "content_base64": oversized})
+    assert too_big.status_code == 400
+
+
+def test_dashboard_page_contains_watermark_ui(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    client = _client(config)
+    page = client.get("/")
+    assert page.status_code == 200
+    html = page.text
+    for token in (
+        'id="watermarkBtn"',
+        'id="watermarkModal"',
+        'id="wmEnabled"',
+        'id="wmType"',
+        'id="wmAsset"',
+        'id="wmFileInput"',
+        'id="wmUploadBtn"',
+        'id="wmText"',
+        'id="wmPosition"',
+        'id="wmOpacity"',
+        'id="wmScale"',
+        'id="wmMargin"',
+        'id="wmStart"',
+        'id="wmEnd"',
+        'id="wmSaveBtn"',
+        'id="wmPreviewStage"',
+        'id="wmPreviewBg"',
+        'id="wmPreviewOverlay"',
+        "openWatermarkModal",
+        "loadWatermarkSettings",
+        "saveWatermarkSettings",
+        "uploadWatermarkLogo",
+        "updateWatermarkPreview",
+        "/api/watermark/settings",
+        "/api/watermark/upload",
+        "wm-preview-overlay",
+    ):
+        assert token in html, token

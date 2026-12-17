@@ -491,3 +491,34 @@ def test_youtube_metadata_includes_subtitles(tmp_path: Path) -> None:
         )
     )
     assert metadata["subtitles"] == subs
+
+
+def test_youtube_metadata_includes_watermark(tmp_path: Path) -> None:
+    config = make_config(tmp_path, mode="manual_only")
+    work = tmp_path / "work" / "douyin" / "887"
+    work.mkdir(parents=True)
+    (work / "edited_wm.mp4").write_bytes(b"edited-watermarked")
+    watermark = {
+        "enabled": True,
+        "applied": True,
+        "source_kind": "image",
+        "position": "top_right",
+        "box": {"x": 800, "y": 30, "w": 230, "h": 72},
+        "qa": {"ok": True},
+    }
+    cleanup_video(
+        "douyin",
+        "887",
+        config.cleanup,
+        workdir=work,
+        edited_path=str(work / "edited_wm.mp4"),
+        metadata={"title": "T", "description": "D", "tags": [], "hashtags": []},
+        source_info={"platform": "douyin", "video_id": "887", "url": "u"},
+        watermark=watermark,
+    )
+    final = tmp_path / "final" / "douyin" / "887"
+    assert (final / "edited.mp4").read_bytes() == b"edited-watermarked"
+    metadata = json.loads(
+        (final / "youtube_metadata.json").read_text(encoding="utf-8")
+    )
+    assert metadata["watermark"] == watermark
