@@ -28,6 +28,31 @@ EDGE_VIETNAMESE_VOICES: list[dict[str, str]] = [
         "gender": "male",
         "locale": "vi-VN",
     },
+    # Verified multilingual Edge voices (ASR transcribed Vietnamese correctly).
+    {
+        "voice_id": "en-US-AvaMultilingualNeural",
+        "provider": "edge",
+        "gender": "female",
+        "locale": "en-US",
+    },
+    {
+        "voice_id": "en-US-AndrewMultilingualNeural",
+        "provider": "edge",
+        "gender": "male",
+        "locale": "en-US",
+    },
+    {
+        "voice_id": "en-US-EmmaMultilingualNeural",
+        "provider": "edge",
+        "gender": "female",
+        "locale": "en-US",
+    },
+    {
+        "voice_id": "en-US-BrianMultilingualNeural",
+        "provider": "edge",
+        "gender": "male",
+        "locale": "en-US",
+    },
 ]
 
 
@@ -321,6 +346,15 @@ def assign_voices_to_speakers(
     cfg = config.dubbing
     provider = str(cfg.provider or "edge").lower().strip()
     catalog = available_vietnamese_voices(provider)
+    configured_pool = [str(v).strip() for v in (getattr(cfg, "voice_pool", None) or []) if str(v).strip()]
+    if configured_pool:
+        valid_ids = {item["voice_id"] for item in catalog}
+        invalid = [v for v in configured_pool if v not in valid_ids]
+        if invalid:
+            raise VoiceAssignmentError(
+                f"Voice ID khong hop le trong dubbing.voice_pool: {', '.join(invalid)}"
+            )
+        catalog = [item for item in catalog if item["voice_id"] in configured_pool]
     if not catalog:
         raise VoiceAssignmentError(f"Khong co voice Vietnamese nao cho provider {provider}.")
     voices_by_id = {item["voice_id"]: item for item in catalog}

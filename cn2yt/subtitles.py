@@ -1917,6 +1917,7 @@ def compute_mask_boxes(
 
     boxes: list[dict[str, Any]] = []
     padding = max(0, int(config.mask_bbox_padding_px))
+    time_pad = max(0, int(getattr(config, "mask_time_padding_ms", 0) or 0))
     for segment in segment_list:
         clipped = _clip_bbox(segment.bbox, rect) if segment.bbox else None
         if clipped is not None:
@@ -1932,8 +1933,8 @@ def compute_mask_boxes(
                             "y": y0,
                             "w": x1 - x0,
                             "h": y1 - y0,
-                            "start_ms": segment.start_ms,
-                            "end_ms": segment.end_ms,
+                            "start_ms": max(0, int(segment.start_ms) - time_pad),
+                            "end_ms": int(segment.end_ms) + time_pad,
                         },
                         rect,
                         config,
@@ -1941,8 +1942,8 @@ def compute_mask_boxes(
                 )
                 continue
         fallback = _fallback_mask_box(width, height, config, fallback_content_rect)
-        fallback["start_ms"] = segment.start_ms
-        fallback["end_ms"] = segment.end_ms
+        fallback["start_ms"] = max(0, int(segment.start_ms) - time_pad)
+        fallback["end_ms"] = int(segment.end_ms) + time_pad
         if _use_content_fallback():
             fallback = _clamp_mask_box(fallback, rect, config)
         boxes.append(fallback)

@@ -384,8 +384,11 @@ def test_downloader_dpapi_attempt_kept_and_cookie_file_redacted(tmp_path: Path, 
 
 def test_voice_catalog_and_validation() -> None:
     voices = available_vietnamese_voices("edge")
-    assert {v["voice_id"] for v in voices} == {"vi-VN-HoaiMyNeural", "vi-VN-NamMinhNeural"}
+    ids = {v["voice_id"] for v in voices}
+    assert {"vi-VN-HoaiMyNeural", "vi-VN-NamMinhNeural"} <= ids
+    assert {"en-US-AvaMultilingualNeural", "en-US-AndrewMultilingualNeural"} <= ids
     assert validate_voice_id("vi-VN-HoaiMyNeural", "edge") is True
+    assert validate_voice_id("en-US-AvaMultilingualNeural", "edge") is True
     assert validate_voice_id("vi-VN-FakeNeural", "edge") is False
 
 
@@ -478,3 +481,22 @@ def test_tts_cache_key_varies_by_voice_video_segment_speaker(tmp_path: Path) -> 
     assert base != tts_cache_path(config, "edge", "Xin chao", "vi-VN-HoaiMyNeural", "+0%", video_id="v2", segment_id="seg_0001", speaker_id="speaker_01")
     assert base != tts_cache_path(config, "edge", "Xin chao", "vi-VN-HoaiMyNeural", "+0%", video_id="v1", segment_id="seg_0002", speaker_id="speaker_01")
     assert base != tts_cache_path(config, "edge", "Xin chao", "vi-VN-HoaiMyNeural", "+0%", video_id="v1", segment_id="seg_0001", speaker_id="speaker_02")
+
+
+def test_voice_pool_restricts_available_voices_and_rejects_invalid(tmp_path: Path) -> None:
+    config = make_config(tmp_path)
+    config.dubbing.voice = ""
+    config.dubbing.voice_pool = ["en-US-AvaMultilingualNeural", "en-US-AndrewMultilingualNeural"]
+    speaker_info = assign_speakers_from_features(
+        [
+            {"segment_id": "seg_0001", "f0_hz": 115.0, "confidence": 0.9},
+            {"segment_id": "seg_0002", "f0_hz": 210.0, "confidence": 0.92},
+        ]
+    )
+    mapping = assign_voices_to_speakers("vid_pool", speaker_info, config)
+    voices = [item["voice_id"] for item in mapping["speakers"].values()]
+    assert voices == ["en-US-AndrewMultilingualNeural", "en-US-AvaMultilingualNeural"]
+    assert mapping["available_voice_count"] == 2
+    config.dubbing.voice_pool = ["vi-VN-NotRealNeural"]
+    with pytest.raises(VoiceAssignmentError):
+        assign_voices_to_speakers("vid_pool", speaker_info, config)

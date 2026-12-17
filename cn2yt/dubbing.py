@@ -1295,8 +1295,12 @@ def dub_video(
             if cfg.allow_overflow
             else 0
         )
-        mp3_path = tts_dir / f"seg_{index:04d}.mp3"
-        wav_path = tts_dir / f"seg_{index:04d}.wav"
+        segment_id = f"seg_{index:04d}"
+        text_key = hashlib.sha256(
+            f"{segment_id}|{segment.speaker_id or 'speaker_01'}|{segment.voice_id or ''}|{text}".encode("utf-8")
+        ).hexdigest()[:12]
+        mp3_path = tts_dir / f"{segment_id}_{text_key}.mp3"
+        wav_path = tts_dir / f"{segment_id}_{text_key}.wav"
         chosen = ""
         last_error = ""
         last_code = "tts_error"
@@ -1304,7 +1308,6 @@ def dub_video(
         providers_tried: list[str] = []
         error_details: list[str] = []
         cached = False
-        segment_id = f"seg_{index:04d}"
         speaker_id = segment.speaker_id or "speaker_01"
         segment_voice = (
             segment.voice_id

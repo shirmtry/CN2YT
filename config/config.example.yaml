@@ -81,7 +81,7 @@ subtitles:
   mode: "hardsub"                   # hardsub | softsub | both | auto
   ocr_engine: "rapidocr"            # rapidocr | paddleocr
   ocr_mode: "subtitle_only"         # subtitle_only (chi OCR subtitle_band) | full_frame
-  ocr_sample_fps: 1
+  ocr_sample_fps: 2
   ocr_region: "bottom"
   ocr_bottom_ratio: 0.42
   subtitle_band_ratio: 0.42         # 0.35-0.42 chieu cao phia duoi content rect
@@ -106,6 +106,7 @@ subtitles:
   mask_opacity: 1.0
   mask_from_ocr_bbox: true
   mask_bbox_padding_px: 12
+  mask_time_padding_ms: 600         # padding thoi gian mask truoc/sau cue de phu subtitle that
   mask_feather_px: 12
   mask_blur_sigma: 12.0
   mask_clamp_max_height_ratio: 0.4
@@ -156,12 +157,13 @@ dubbing:
   tts_lra: 11.0
   tts_compressor: true
   tts_retry_attempts: 5                # so lan retry Edge TTS (exponential backoff + jitter)
-  tts_retry_base_ms: 800              # backoff co so 2s
-  tts_retry_max_ms: 5000              # backoff toi da 30s
-  tts_final_retry_delay_ms: 1000      # cho ngan truoc lan thu lai cuoi truoc khi danh dau phrase loi
+  tts_retry_base_ms: 500              # backoff co so 2s
+  tts_retry_max_ms: 2000              # backoff toi da 30s
+  tts_final_retry_delay_ms: 0         # 0 = khong cho lau; runner retry theo cache
   tts_voice_fallback: true             # cho phep thu voice du phong (nam <-> nu) khi Edge TTS fail
   tts_fallback_voice_attempts: 3
   tts_cache_enabled: true              # cache TTS theo hash(text+voice+rate)
+  voice_pool: []                       # rong = dung toan bo catalog da xac minh (vi-VN + multilingual)
   tts_request_delay_ms: 500            # nghi giua cac request Edge TTS de giam 1006/rate-limit
   tts_cooldown_seconds: 0              # 0 = khong khoa ca video khi mot phrase loi; runner se thu lai theo cache
   edge_ssml_breaks: true

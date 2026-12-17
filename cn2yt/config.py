@@ -241,6 +241,7 @@ class SubtitlesConfig:
     mask_opacity: float = 1.0
     mask_from_ocr_bbox: bool = True
     mask_bbox_padding_px: int = 12
+    mask_time_padding_ms: int = 0
     mask_feather_px: int = 12
     mask_blur_sigma: float = 12.0
     mask_clamp_max_height_ratio: float = 0.4
@@ -342,6 +343,7 @@ class DubbingConfig:
     tts_voice_fallback: bool = True
     tts_fallback_voice_attempts: int = 3
     tts_cache_enabled: bool = True
+    voice_pool: list[str] = field(default_factory=list)
     tts_request_delay_ms: int = 0
     tts_cooldown_seconds: int = 0
     tts_normalize_lufs: float = -16.0
@@ -1032,6 +1034,14 @@ class Config:
                     12,
                 ),
             ),
+            mask_time_padding_ms=max(
+                0,
+                _as_int(
+                    sub_raw.get("mask_time_padding_ms"),
+                    "subtitles.mask_time_padding_ms",
+                    0,
+                ),
+            ),
             mask_feather_px=max(
                 0,
                 _as_int(
@@ -1281,6 +1291,13 @@ class Config:
                 ),
             ),
             tts_cache_enabled=_as_bool(dub_raw.get("tts_cache_enabled"), True),
+            voice_pool=[
+                str(item).strip()
+                for item in (dub_raw.get("voice_pool") or [])
+                if str(item).strip()
+            ]
+            if isinstance(dub_raw.get("voice_pool"), list)
+            else [],
             tts_request_delay_ms=max(
                 0,
                 _as_int(
