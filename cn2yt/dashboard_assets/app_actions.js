@@ -1165,6 +1165,25 @@ async function uploadWatermarkLogo() {
   reader.readAsDataURL(file);
 }
 
+async function openDataFolder() {
+  try {
+    const data = await api('/api/app/open-data-folder', { method: 'POST' });
+    toast('Đã mở thư mục dữ liệu: ' + (data.path || ''), 'ok');
+  } catch (e) {
+    toast('Không mở được thư mục dữ liệu: ' + e.message, 'bad');
+  }
+}
+
+async function shutdownApp() {
+  if (!confirm('Tắt CN2YT? Các tác vụ đang chạy có thể bị dừng.')) return;
+  try {
+    await api('/api/app/shutdown', { method: 'POST' });
+    toast('CN2YT đang tắt. Bạn có thể đóng tab này.', 'ok');
+  } catch (e) {
+    toast('Không tắt được ứng dụng: ' + e.message, 'bad');
+  }
+}
+
 function bindEvents() {
   $('statusFilter').addEventListener('click', (event) => {
     const target = event.target.closest('.seg-btn');
@@ -1278,6 +1297,8 @@ function bindEvents() {
   });
   $('approveAllConfirmBtn').addEventListener('click', confirmApproveAll);
   $('watermarkBtn').addEventListener('click', openWatermarkModal);
+  if ($('dataFolderBtn')) $('dataFolderBtn').addEventListener('click', openDataFolder);
+  if ($('shutdownBtn')) $('shutdownBtn').addEventListener('click', shutdownApp);
   $('wmUploadBtn').addEventListener('click', () => $('wmFileInput').click());
   $('wmFileInput').addEventListener('change', uploadWatermarkLogo);
   $('wmSaveBtn').addEventListener('click', saveWatermarkSettings);

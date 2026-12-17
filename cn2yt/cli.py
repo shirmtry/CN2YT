@@ -31,6 +31,7 @@ from .link_parser import parse_video_ids
 from .localizer import Localizer
 from .logging_setup import setup_logging
 from .orchestrator import Pipeline
+from .runtime_paths import resource_path
 from .scheduler import Scheduler
 from .state import StateDB, iso
 from .subtitles import (
@@ -435,7 +436,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         shutil.copyfile(EXAMPLE_CONFIG_PATH, destination)
         print(f"Da tao config: {destination}")
 
-    env_example = PROJECT_ROOT / ".env.example"
+    env_example = resource_path(".env.example")
     env_file = PROJECT_ROOT / ".env"
     if env_example.is_file() and not env_file.exists():
         shutil.copyfile(env_example, env_file)

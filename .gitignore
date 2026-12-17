@@ -3,6 +3,8 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .env
+.env.*
+!.env.example
 data/
 logs/
 secrets/
@@ -10,3 +12,20 @@ config/config.yaml
 config/config.local.yaml
 *.part
 *.info.json
+build/
+dist/
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+*.db
+*.log
+*.mp3
+*.mp4
+*.wav
+*.mov
+*.mkv
+*.webm
+*.avi
+
+# Local URL/evidence lists
+urls*.txt

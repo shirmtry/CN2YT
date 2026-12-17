@@ -20,14 +20,22 @@ def setup_logging(level: str = "INFO", log_dir: Path | None = None) -> logging.L
     root.setLevel(getattr(logging, level.upper(), logging.INFO))
     formatter = logging.Formatter(_FORMAT, datefmt=_DATEFMT)
 
-    try:
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
-    except (AttributeError, ValueError):
-        pass
-
-    console = logging.StreamHandler(stream=sys.stdout)
-    console.setFormatter(formatter)
-    root.addHandler(console)
+    if sys.stdout is not None:
+        try:
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+        console = logging.StreamHandler(stream=sys.stdout)
+        console.setFormatter(formatter)
+        root.addHandler(console)
+    elif sys.stderr is not None:
+        try:
+            sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+        console = logging.StreamHandler(stream=sys.stderr)
+        console.setFormatter(formatter)
+        root.addHandler(console)
 
     if log_dir is not None:
         log_dir.mkdir(parents=True, exist_ok=True)

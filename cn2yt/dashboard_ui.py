@@ -2,7 +2,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
-_ASSETS_DIR = Path(__file__).with_name("dashboard_assets")
+from .runtime_paths import resource_path
+
+_ASSETS_DIR = resource_path("cn2yt", "dashboard_assets")
+if not _ASSETS_DIR.is_dir():
+    _ASSETS_DIR = Path(__file__).with_name("dashboard_assets")
 
 
 def _read_asset(name: str) -> str:

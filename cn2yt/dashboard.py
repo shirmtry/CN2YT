@@ -13,12 +13,13 @@ import threading
 import uuid
 import webbrowser
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 import yaml
 
+from . import __version__
 from .config import (
     PROJECT_ROOT,
     WATERMARK_POSITIONS,
@@ -40,6 +41,7 @@ from .models import (
 )
 from .orchestrator import Pipeline
 from .reason_codes import classify_status, reason_fields, stored_status_info
+from .runtime_paths import is_frozen
 from .state import StateDB, iso, utc_now
 from .subtitles import (
     SubtitleError,
@@ -1437,12 +1439,67 @@ def _save_watermark_config_file(path: Path, wm: WatermarkConfig) -> None:
     os.replace(tmp, path)
 
 
-def create_app(config: Config, logger: logging.Logger) -> FastAPI:
+def _open_directory(directory: Path) -> None:
+    if os.name == "nt":
+        os.startfile(str(directory))  # type: ignore[attr-defined]
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(directory)])
+    else:
+        subprocess.Popen(["xdg-open", str(directory)])
+
+
+def create_app(
+    config: Config,
+    logger: logging.Logger,
+    *,
+    on_shutdown: Callable[[], Any] | None = None,
+    on_open_data_folder: Callable[[Path], Any] | None = None,
+) -> FastAPI:
     app = FastAPI(title="cn2yt dashboard")
 
     @app.get("/", response_class=HTMLResponse)
     def index() -> HTMLResponse:
         return HTMLResponse(render_page(config.dashboard.refresh_seconds))
+
+    @app.get("/api/app/info")
+    def app_info() -> JSONResponse:
+        return JSONResponse(
+            {
+                "version": __version__,
+                "frozen": is_frozen(),
+                "app_root": str(PROJECT_ROOT),
+                "config_path": str(config.path),
+                "log_dir": str(config.app.log_dir),
+                "workdir": str(config.app.workdir),
+                "library_dir": str(config.app.library_dir),
+                "final_dir": str(config.cleanup.keep_final_in),
+                "watermark_asset": _watermark_dict(config).get("image_path", ""),
+            }
+        )
+
+    @app.post("/api/app/open-data-folder")
+    def app_open_data_folder() -> JSONResponse:
+        directory = Path(PROJECT_ROOT)
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            if on_open_data_folder is not None:
+                on_open_data_folder(directory)
+            else:
+                _open_directory(directory)
+        except Exception as exc:
+            raise HTTPException(500, "Khong mo duoc thu muc du lieu.") from exc
+        return JSONResponse({"ok": True, "path": str(directory)})
+
+    @app.post("/api/app/shutdown")
+    def app_shutdown() -> JSONResponse:
+        if on_shutdown is None:
+            raise HTTPException(400, "Tinh nang tat ung dung khong kha dung trong che do nay.")
+        try:
+            on_shutdown()
+        except Exception as exc:
+            raise HTTPException(500, "Khong the tat ung dung.") from exc
+        logger.info("Nhan yeu cau tat ung dung tu dashboard.")
+        return JSONResponse({"ok": True})
 
     @app.get("/api/watermark")
     def watermark_get() -> JSONResponse:
@@ -2338,12 +2395,7 @@ def create_app(config: Config, logger: logging.Logger) -> FastAPI:
         if directory is None:
             raise HTTPException(404, "video not found")
         try:
-            if os.name == "nt":
-                os.startfile(str(directory))  # type: ignore[attr-defined]
-            elif sys.platform == "darwin":
-                subprocess.Popen(["open", str(directory)])
-            else:
-                subprocess.Popen(["xdg-open", str(directory)])
+            _open_directory(directory)
         except Exception as exc:
             raise HTTPException(500, "Khong mo duoc folder.") from exc
         return JSONResponse({"ok": True})
@@ -2367,15 +2419,29 @@ def run_dashboard(
     logger: logging.Logger,
     *,
     port: int | None = None,
+    host: str | None = None,
     open_browser: bool = True,
 ) -> None:
     import uvicorn
 
-    app = create_app(config, logger)
+    actual_host = host or config.dashboard.host
     actual_port = port or config.dashboard.port
+    server_holder: dict[str, Any] = {}
+
+    def request_shutdown() -> None:
+        server = server_holder.get("server")
+        if server is not None:
+            server.should_exit = True
+
+    app = create_app(config, logger, on_shutdown=request_shutdown)
+    server = uvicorn.Server(
+        uvicorn.Config(app, host=actual_host, port=actual_port, log_level="info")
+    )
+    server_holder["server"] = server
     if open_browser:
+        browser_host = "127.0.0.1" if actual_host in ("0.0.0.0", "::") else actual_host
         threading.Timer(
             1.0,
-            lambda: webbrowser.open(f"http://{config.dashboard.host}:{actual_port}"),
+            lambda: webbrowser.open(f"http://{browser_host}:{actual_port}"),
         ).start()
-    uvicorn.run(app, host=config.dashboard.host, port=actual_port, log_level="info")
+    server.run()

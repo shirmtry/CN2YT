@@ -15,6 +15,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from .errors import WatermarkError
 from .media_validation import validate_media_file
+from .runtime_paths import project_root
 
 WATERMARK_POSITIONS = (
     "top_left",
@@ -35,7 +36,7 @@ def _resolve_path(value: Any) -> Path | None:
         return None
     p = Path(os.path.expandvars(text)).expanduser()
     if not p.is_absolute():
-        p = Path(__file__).resolve().parents[1] / p
+        p = project_root() / p
     return p
 
 

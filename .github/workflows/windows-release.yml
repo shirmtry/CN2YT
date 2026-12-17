@@ -1,0 +1,154 @@
+name: Windows Release Build
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build, test, and smoke-test Windows release
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11.1 (x64)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11.1"
+          architecture: x64
+          cache: pip
+          cache-dependency-path: requirements-build.txt
+
+      - name: Install pinned build/runtime/test dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-build.txt
+
+      - name: Install FFmpeg runtime dependency
+        shell: pwsh
+        run: |
+          choco install ffmpeg -y --no-progress
+          ffmpeg -version
+          ffprobe -version
+
+      - name: Run regression tests
+        shell: pwsh
+        run: python -X utf8 -m pytest -o addopts="" -q
+
+      - name: Run static and JavaScript checks
+        shell: pwsh
+        run: |
+          python -m pyflakes cn2yt tests scripts/build_windows.py cn2yt_launcher.py
+          node --check cn2yt/dashboard_assets/app.js
+          node --check cn2yt/dashboard_assets/app_actions.js
+
+      - name: Run START.bat regression tests
+        shell: pwsh
+        run: |
+          python -m venv .venv --without-pip
+          powershell -NoProfile -ExecutionPolicy Bypass -File scripts/test_start_bat.ps1
+
+      - name: Build Windows executable, package portable ZIP, and smoke-test exe
+        shell: pwsh
+        run: python -X utf8 scripts/build_windows.py
+
+      - name: Verify generated checksums
+        shell: pwsh
+        run: |
+          $entries = Get-Content dist\SHA256SUMS.txt
+          if (-not $entries) { throw "SHA256SUMS.txt is empty" }
+          foreach ($line in $entries) {
+            if ($line -notmatch '^([0-9a-f]{64})  (.+)$') { throw "Invalid checksum line: $line" }
+            $expected = $Matches[1]
+            $name = $Matches[2]
+            $path = if ($name -eq 'CN2YT.exe' -or $name -eq 'CN2YT-Windows-x64-Portable.zip') { Join-Path dist $name } else { Join-Path . $name }
+            if (-not (Test-Path -LiteralPath $path)) { throw "Missing artifact: $path" }
+            $actual = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($actual -ne $expected) { throw "Checksum mismatch for $name" }
+            Write-Host "Checksum OK: $name"
+          }
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release-assets
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            dist/CN2YT.exe
+            dist/CN2YT-Windows-x64-Portable.zip
+            dist/SHA256SUMS.txt
+            dist/CN2YT-smoke-report.json
+            CN2YT-Quick-Start-Windows.md
+            THIRD_PARTY_NOTICES.md
+
+  release:
+    name: Publish or verify GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout release notes
+        uses: actions/checkout@v4
+
+      - name: Download built release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-release-assets
+          path: release-assets
+
+      - name: Verify artifact presence and sizes
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in CN2YT.exe CN2YT-Windows-x64-Portable.zip SHA256SUMS.txt CN2YT-Quick-Start-Windows.md THIRD_PARTY_NOTICES.md; do
+            test -s "release-assets/$f" || { echo "Missing or empty artifact: $f"; exit 1; }
+          done
+
+      - name: Publish release or verify an existing release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          required=(CN2YT.exe CN2YT-Windows-x64-Portable.zip SHA256SUMS.txt CN2YT-Quick-Start-Windows.md THIRD_PARTY_NOTICES.md)
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; preserving it and verifying required assets."
+            mapfile -t existing < <(gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name')
+            for f in "${required[@]}"; do
+              found=0
+              for e in "${existing[@]}"; do
+                if [ "$e" = "$f" ]; then found=1; break; fi
+              done
+              if [ "$found" -ne 1 ]; then echo "Existing release missing asset: $f"; exit 1; fi
+            done
+            for f in "${required[@]}"; do
+              printf 'Release asset OK: %s\n' "$f"
+            done
+          else
+            prerelease=()
+            case "$TAG" in *-*) prerelease=(--prerelease) ;; esac
+            gh release create "$TAG" \
+              "release-assets/CN2YT.exe" \
+              "release-assets/CN2YT-Windows-x64-Portable.zip" \
+              "release-assets/SHA256SUMS.txt" \
+              "release-assets/CN2YT-Quick-Start-Windows.md" \
+              "release-assets/THIRD_PARTY_NOTICES.md" \
+              --repo "$REPO" \
+              --verify-tag \
+              --title "CN2YT $TAG - Windows Release" \
+              --notes-file .github/release-notes-template.md \
+              "${prerelease[@]}"
+          fi

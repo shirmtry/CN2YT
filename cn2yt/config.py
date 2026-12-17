@@ -8,9 +8,12 @@ from typing import Any
 
 import yaml
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
+from .runtime_paths import project_root, resource_root
+
+PROJECT_ROOT = project_root()
+RESOURCE_ROOT = resource_root()
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config" / "config.yaml"
-EXAMPLE_CONFIG_PATH = PROJECT_ROOT / "config" / "config.example.yaml"
+EXAMPLE_CONFIG_PATH = RESOURCE_ROOT / "config" / "config.example.yaml"
 ENV_FILE = PROJECT_ROOT / ".env"
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^}]*))?\}")
@@ -615,8 +618,12 @@ class Config:
         if config_path is None or not config_path.is_file():
             hint = f"Khong tim thay file config: {config_path}"
             if EXAMPLE_CONFIG_PATH.is_file():
+                try:
+                    example_display = EXAMPLE_CONFIG_PATH.relative_to(PROJECT_ROOT).as_posix()
+                except ValueError:
+                    example_display = "config/config.example.yaml"
                 hint += (
-                    f"\nGoi y: copy '{EXAMPLE_CONFIG_PATH.relative_to(PROJECT_ROOT)}' "
+                    f"\nGoi y: copy '{example_display}' "
                     "thanh 'config/config.yaml' hoac chay: python -m cn2yt init"
                 )
             raise ConfigError(hint)

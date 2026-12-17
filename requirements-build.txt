@@ -1,0 +1,20 @@
+# Pinned dependencies for the Windows x64 PyInstaller build and release workflow.
+PyYAML==6.0.5
+requests==2.34.2
+yt-dlp==2026.12.12
+deep-translator==1.11.4
+python-dotenv==1.2.4
+croniter==7.0.0
+google-api-python-client==2.204.1
+google-auth-oauthlib==1.5.0
+google-auth-httplib2==0.4.4
+edge-tts==7.4.2
+fastapi==0.168.1
+uvicorn==0.57.0
+rapidocr-onnxruntime==1.4.4
+opencv-python==5.1.0.95
+numpy==2.4.6
+pillow==13.0.0
+pyinstaller==6.22.3
+pytest==9.2.0
+pyflakes==4.1.0
